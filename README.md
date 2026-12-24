@@ -253,9 +253,18 @@ the GPU checks.
 
 ## Credits and license
 
-Tern builds on [MLX](https://github.com/ml-explore/mlx), [MLX Swift](https://github.com/ml-explore/mlx-swift)
-and [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) (MIT). The files in `patches/` and
-`probe/loader.patch` modify those projects. The Qwen4 weights are not part of this repository and
-remain under their own license, which Ollama stores with the model.
+Tern is released under the [MIT License](LICENSE).
 
-Tern does not have a license yet.
+It builds on [MLX](https://github.com/ml-explore/mlx), [MLX Swift](https://github.com/ml-explore/mlx-swift)
+and [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm), all MIT-licensed. The files in
+`patches/` and `probe/loader.patch` modify those projects; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The Qwen4 weights are not part of this repository
+and remain under their own license, which Ollama stores with the model.
+
+## Learn how models like this work
+
+Curious what is happening inside the model Tern runs? [Mechanistic interpretability from Algebra I](https://mari0d.github.io/mechinterp/)
+([source](https://github.com/mari0d/mechinterp)) is a free, self-paced course that starts from
+signed arithmetic and works up to dot products, attention, probabilities and patching experiments
+on a small trained transformer. The lessons are interactive and run in the browser without
+installation.
