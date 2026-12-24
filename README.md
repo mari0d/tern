@@ -235,6 +235,7 @@ idle and normal memory pressure, and they write to new output directories under 
 .runtime/venv/bin/python -B checks/window_check.py .runtime/checks/window --speed     # drafting to the full 262K window (~1 hour)
 .runtime/venv/bin/python -B checks/pair_kernel_check.py .runtime/checks/pair-kernel   # two-row MXFP8 kernel, bit for bit
 .runtime/venv/bin/python -B checks/kernel_cost.py .runtime/checks/kernel-cost         # speed cost of each exactness correction
+.runtime/venv/bin/python -B checks/overlap_check.py .runtime/checks/overlap           # CPU, GPU and pipelining per decode step
 ```
 
 CI runs the unit tests, Python syntax checks and the patch pin checks on every push. It cannot run
@@ -251,7 +252,7 @@ the GPU checks.
 | `build.sh`, `build_release.py` | Build scripts |
 | `checks/` | GPU release checks and their synthetic fixtures |
 | `tests/` | Unit tests |
-| `docs/` | Drafting correctness and validation history |
+| `docs/` | Drafting correctness and validation history, and where decode time goes |
 
 ## Credits and license
 
