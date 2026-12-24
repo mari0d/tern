@@ -194,7 +194,7 @@ trusted with the others' system prompts and tool definitions. `bin/tern status` 
 worker proposes one token per step and verifies it alongside the previous one. Only the release
 worker can draft; the debug worker is refused because it lacks the corrected kernels.
 
-On cache hits with 384 generated tokens, drafting cut decode time per token by 24–26% between
+On cache hits with 384 generated tokens, drafting cut decode time per token by 30–33% between
 8K and 131K input tokens. In greedy mode its scores matched ordinary decoding exactly at every
 traced position. With sampling, each mode is reproducible on its own, but the two modes consume
 randomness differently and can produce different text. At the full 262,144-token window, drafted
@@ -233,6 +233,8 @@ idle and normal memory pressure, and they write to new output directories under 
 .runtime/venv/bin/python -B checks/cancel_check.py    # disconnects keep the worker loaded
 .runtime/venv/bin/python -B checks/decode_scaling.py .runtime/checks/speed            # drafting speed by prompt length
 .runtime/venv/bin/python -B checks/window_check.py .runtime/checks/window --speed     # drafting to the full 262K window (~1 hour)
+.runtime/venv/bin/python -B checks/pair_kernel_check.py .runtime/checks/pair-kernel   # two-row MXFP8 kernel, bit for bit
+.runtime/venv/bin/python -B checks/kernel_cost.py .runtime/checks/kernel-cost         # speed cost of each exactness correction
 ```
 
 CI runs the unit tests, Python syntax checks and the patch pin checks on every push. It cannot run

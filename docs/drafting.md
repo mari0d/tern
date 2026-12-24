@@ -29,7 +29,8 @@ ordinary decoding. Layer-by-layer probes found the first difference in layer 3. 
 MLX's wide `gemv` route, and MXFP8 projections took `qmv_wide`, both of which share weight reads
 across rows and sum in a different order. The patch routes two-row BF16 products through batched
 single-row `gemv` and skips `qmv_wide` for MXFP8. Afterwards all 180 tokens and all retained scores
-matched.
+matched. Two-row MXFP8 products now go through a dedicated kernel that keeps the single-row order
+while reading each weight once ([below](#what-exactness-costs-and-getting-most-of-it-back)).
 
 **2. The dense/sparse attention switch (`patches/release-boundary.patch`).** The model attends
 densely while a forward pass holds at most `indexer_budget` keys (2,048), and sparsely above that.
@@ -74,14 +75,15 @@ alternating order:
 
 | Input tokens | Ordinary | Drafting | Change | Drafts accepted |
 |---|---:|---:|---:|---:|
-| 8,139 | 23.3 ms/token | 17.7 ms/token | −24% | 173 of 210 |
-| 32,686 | 23.8 ms/token | 17.6 ms/token | −26% | 179 of 204 |
-| 65,458 | 24.4 ms/token | 18.6 ms/token | −24% | 182 of 200 |
-| 131,024 | 25.4 ms/token | 19.4 ms/token | −24% | 181 of 202 |
+| 8,139 | 23.7 ms/token | 16.3 ms/token | −31% | 173 of 210 |
+| 32,686 | 24.1 ms/token | 16.2 ms/token | −33% | 179 of 204 |
+| 65,458 | 24.6 ms/token | 16.8 ms/token | −32% | 182 of 200 |
+| 131,024 | 25.2 ms/token | 17.7 ms/token | −30% | 181 of 202 |
 
-Each mode produced identical output at every length.
+Each mode produced identical output at every length. These timings include the two-row MXFP8 kernel
+described below; before it, drafting was 24–26% faster than ordinary decoding.
 
-At the full window (`checks/window_check.py`), the worker decoded 6,257 tokens after a 255,887-token
+At the full window (`checks/window_check.py`, before the two-row MXFP8 kernel), the worker decoded 6,257 tokens after a 255,887-token
 prompt at 26.9 ms/token ordinary and 19.6 ms/token drafted on a cache hit, 27% faster. That prompt
 asks the model to copy text back, so drafting accepted 3,109 of 3,146 proposals; real work accepts
 fewer (about 88% in agent sessions). The cold prefill took 528 s, and MLX memory peaked at 38.3 GiB.
@@ -89,26 +91,35 @@ fewer (about 88% in agent sessions). The cold prefill took 528 s, and MLX memory
 In 30 end-to-end coding-agent sessions with an earlier corrected build, drafting cut Tern's median
 session time by 14.4%, from 24.3 s to 20.8 s.
 
-## What exactness costs
+## What exactness costs, and getting most of it back
 
 `checks/kernel_cost.py` builds a temporary worker whose corrections can be switched per request,
 prefills each prompt once, and times 384-token drafted decodes on cache hits for each combination,
 three rounds in shuffled order. Time per verification round (decode time over tokens minus accepted
 drafts) separates kernel speed from changes in acceptance, which shift whenever output changes.
 
+The first measurement found that keeping exactness cost 13–17% per round, almost all of it from
+the MXFP8 correction. Keeping two-row MXFP8 products off `qmv_wide` meant running the single-row
+kernel once per row, so every weight was read twice.
+
+The release patch now adds a fourth piece: a two-row MXFP8 kernel compiled at runtime from MLX's own
+headers. It keeps the single-row kernel's thread layout, block loop, `qdot` and `simd_sum` for each
+row, but each thread carries both input rows, so every weight is read once.
+`checks/pair_kernel_check.py` proves it bit for bit. Across all 385 MXFP8 projections in the model,
+with 8 random input pairs each, none of 24.3 million output values differed from single-row decoding.
+As a positive control, stock `qmv_wide` differed in 1,359 values across 284 projections, so the test
+does detect a change in summation order.
+
 | Per verification round | 8,139 tokens | 32,686 tokens | 131,024 tokens |
 |---|---:|---:|---:|
-| All corrections | 32.4 ms | 33.2 ms | 36.5 ms |
-| Stock MLX kernels | 27.7 ms | 28.3 ms | 31.7 ms |
-| Cost of exactness | +17% | +17% | +15% |
-| Without only the MXFP8 correction | −14% | −14% | −12% |
-| Without only the BF16 gemv redirect | 0% | 0% | −1% |
-| Without only the one-column fix | −1% | −1% | −1% |
+| Exact, single-row kernel per row | 32.5 ms | 33.2 ms | 36.7 ms |
+| Exact, with the two-row MXFP8 kernel | 29.6 ms | 30.4 ms | 34.1 ms |
+| Stock MLX kernels, not exact | 27.7 ms | 28.6 ms | 32.5 ms |
+| Cost of exactness | 17% → 7% | 16% → 6% | 13% → 5% |
 
-Nearly all of the cost is the MXFP8 correction, which keeps two-row products off `qmv_wide`, the
-kernel that reads each weight once for both rows. With stock kernels, drafting decoded at 14.9 to
-17.0 ms/token, but output differed from ordinary decoding at every length. A two-row MXFP8 kernel
-that shares weight reads while keeping each row's summation order could recover most of the cost.
+Most of what remains is still MXFP8 (about 5%): the new kernel keeps the single-row layout, which
+uses memory bandwidth less efficiently than `qmv_wide`. The BF16 gemv redirect and the one-column fix
+cost about 1% each.
 
 ## Limits
 

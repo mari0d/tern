@@ -2,7 +2,8 @@
 
 Builds a temporary release worker whose corrections can be chosen per request with a bitmask:
 1 routes two-row BF16 products through batched single-row gemv, 2 keeps two-row MXFP8 products
-off qmv_wide, and 4 reduces one-column BF16 products row by row. Each prompt is prefilled once.
+off qmv_wide, 4 reduces one-column BF16 products row by row, and 8 runs two-row MXFP8 products
+through the shared-read pair kernel, which keeps the single-row reduction order. Each prompt is prefilled once.
 All configurations then run on cache hits, in a shuffled order each round, together with ordinary
 decoding as the reference. The temporary worker is never installed or served.
 """
@@ -16,7 +17,9 @@ import tempfile
 from common import RUNTIME, prepare, process, request, require, tokenizer, wait_ready
 from decode_scaling import LIMIT, body
 
-CONFIGS = {'all': 7, 'no BF16 gemv': 6, 'no MXFP8 qmv': 5, 'no one-column': 3, 'none': 0}
+# 'all' is the current release. Without bit 8, MXFP8 pairs run the single-row kernel once per row.
+CONFIGS = {'all': 15, 'without pair kernel': 7, 'no BF16 gemv': 14, 'no MXFP8 correction': 5,
+           'no one-column': 11, 'none': 0}
 
 
 def change(src, old, new, count=1):
@@ -40,10 +43,12 @@ def selectable_binary(folder):
     q = (folder/'quantized.cpp').read_text()
     q = change(q, 'extern std::atomic<bool> tern_verifying;', 'extern std::atomic<int> tern_verifying;')
     q = change(q, '&& tern_verifying.load()))', '&& (tern_verifying.load() & 2)))')
+    q = change(q, 'mode == "mxfp8" && tern_verifying.load() && !biases',
+               'mode == "mxfp8" && (tern_verifying.load() & 8) && !biases')
     (folder/'quantized.cpp').write_text(q)
     w = (folder/'Worker.swift').read_text()
     w = change(w, 'let verify: Bool?', 'let verify: Bool?\n    let dispatch: Int32?')
-    w = change(w, 'tern_set_verifying(1)', 'tern_set_verifying(request.dispatch ?? 7)')
+    w = change(w, 'tern_set_verifying(1)', 'tern_set_verifying(request.dispatch ?? 15)')
     (folder/'Worker.swift').write_text(w)
     (folder/'mlx.metallib').symlink_to(RUNTIME/'mlx.metallib')
     return link(folder)
@@ -91,7 +96,7 @@ def run(dest, sizes, rounds):
                 for config, _ in schedule:
                     wait_ready()
                     draft = config != 'ordinary'
-                    bits = 7 if config == 'warm' else CONFIGS.get(config, 7)
+                    bits = 15 if config == 'warm' else CONFIGS.get(config, 15)
                     ids, _, m = request(proc, dict(req, speculative=draft, dispatch=bits))
                     row = dict(m)
                     # A round verifies one proposal and emits one token plus any accepted draft,
