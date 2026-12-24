@@ -50,24 +50,24 @@ flowchart LR
 ## Why not just use Ollama?
 
 For most people, Ollama is the better choice. It supports many models, it's easy to install, and in
-our own end-to-end coding-agent sessions it was **faster**: across 30 sessions of ten engineering
+my own end-to-end coding-agent sessions it was **faster**: across 30 sessions of ten engineering
 tasks, Ollama's median session took 16.7 s against 20.8 s for Tern with drafting and 24.3 s for Tern
 without it. Ollama also generated answers faster (about 60 tokens/s against 52 for Tern with drafting).
 
-Tern exists because we wanted properties for one model that a general-purpose runner doesn't aim for:
+I built Tern because I wanted properties for one model that a general-purpose runner doesn't aim for:
 
 - **Reproducible output.** With a fixed seed, Tern gives the same tokens for the same request and
   cache history. In a rerun of 60 recorded agent sessions, every Tern session matched its earlier
   run, including tool calls and token counts. Under the same protocol, 14 of 27 Ollama sessions
   that completed in both runs matched. Repeatability makes it possible to debug an agent, compare
   changes and rerun an evaluation.
-- **Prompt reuse you can see and control.** In our Ollama usage logs, long waits came almost
+- **Prompt reuse you can see and control.** In my Ollama usage logs, long waits came almost
   entirely from requests whose prompt was not reused: a median of 228 s to the first token with at
   most 20% of the input cached, against 1.6 s with at least 95% cached. Tern makes reuse explicit.
   A client names a cache session. Each response reports whether it hit the session's private
   checkpoint, a shared system-and-tools prefix, or nothing, and how many tokens it reused.
 - **Drafting checked against ordinary decoding.** Tern's opt-in multi-token-prediction drafting
-  produces exactly the same scores and tokens as ordinary greedy decoding on every case we have
+  produces exactly the same scores and tokens as ordinary greedy decoding on every case I have
   traced, up to the full 262K window. Getting there meant fixing kernel choices that summed in a
   different order for two rows than for one ([details](docs/drafting.md)).
 - **A second implementation over the same weights.** Tern reads the very files Ollama serves. When
