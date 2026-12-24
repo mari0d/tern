@@ -60,6 +60,7 @@ score vector and requires those to match too.
 | 2,045–2,049 input tokens | Identical output in every mode. The boundary step fires once at 2,046 and 2,047 |
 | 8K, 32K and 128K tool-use prompts | Identical output in every mode. Each requests the expected `read_file` call |
 | Traced 384-token runs at 8,139, 32,686, 65,458 and 131,024 input tokens | All 1,532 retained score vectors match ordinary decoding, cold and cached |
+| Full window: 255,887 input + 6,257 generated = 262,144 tokens | Identical tokens in every mode. All 6,256 retained score vectors match ordinary decoding, cold and cached |
 | Disconnect mid-request | The worker stops within about half a second and keeps its caches |
 
 The synthetic long prompts are fictional room-record conversations, frozen in
@@ -80,6 +81,11 @@ alternating order:
 
 Each mode produced identical output at every length.
 
+At the full window (`checks/window_check.py`), the worker decoded 6,257 tokens after a 255,887-token
+prompt at 26.9 ms/token ordinary and 19.6 ms/token drafted on a cache hit, 27% faster. That prompt
+asks the model to copy text back, so drafting accepted 3,109 of 3,146 proposals; real work accepts
+fewer (about 88% in agent sessions). The cold prefill took 528 s, and MLX memory peaked at 38.3 GiB.
+
 In 30 end-to-end coding-agent sessions with an earlier corrected build, drafting cut Tern's median
 session time by 14.4%, from 24.3 s to 20.8 s.
 
@@ -87,7 +93,6 @@ session time by 14.4%, from 24.3 s to 20.8 s.
 
 - Exactness is checked, not proven. Another shape-dependent kernel choice could still exist. The
   traced check is the way to look for one: `checks/release_check.py <dir> <cases> --trace`.
-- Drafting has not been validated at the full 262K window.
 - With sampling (temperature above zero and top-k above one), each mode is reproducible with a seed,
   but drafting and ordinary decoding consume randomness differently, so their text can differ.
 - The Ollama-compatible sampler supports greedy drafting only.

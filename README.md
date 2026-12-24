@@ -68,7 +68,7 @@ Tern exists because we wanted properties for one model that a general-purpose ru
   checkpoint, a shared system-and-tools prefix, or nothing, and how many tokens it reused.
 - **Drafting checked against ordinary decoding.** Tern's opt-in multi-token-prediction drafting
   produces exactly the same scores and tokens as ordinary greedy decoding on every case we have
-  traced, up to 131K input tokens. Getting there meant fixing kernel choices that summed in a
+  traced, up to the full 262K window. Getting there meant fixing kernel choices that summed in a
   different order for two rows than for one ([details](docs/drafting.md)).
 - **A second implementation over the same weights.** Tern reads the very files Ollama serves. When
   an answer looks wrong, running it through an independent runtime helps separate model behavior
@@ -83,7 +83,8 @@ experimental server for one model and one kind of workload.
 ## Requirements
 
 - Apple silicon Mac with enough unified memory: the worker peaked at about 25 GiB with a 32K-token
-  prompt and 30 GiB at 128K, excluding memory-mapped weights. Development used 48 GiB.
+  prompt, 30 GiB at 128K and 38 GiB with drafting at the full 262K window, excluding memory-mapped
+  weights. Development used 48 GiB. Close large applications before filling the window.
 - macOS 27 on arm64. The pinned Metal shader library is built for it.
 - Swift 6.3, Python 3.12 and [uv](https://docs.astral.sh/uv/).
 - The pinned weights in the local Ollama store:
@@ -196,8 +197,9 @@ worker can draft; the debug worker is refused because it lacks the corrected ker
 On cache hits with 384 generated tokens, drafting cut decode time per token by 24–26% between
 8K and 131K input tokens. In greedy mode its scores matched ordinary decoding exactly at every
 traced position. With sampling, each mode is reproducible on its own, but the two modes consume
-randomness differently and can produce different text. Drafting has not been validated at the full
-262K window. [docs/drafting.md](docs/drafting.md) has the measurements, the bugs found along the way,
+randomness differently and can produce different text. At the full 262,144-token window, drafted
+and ordinary runs produced identical tokens and score vectors, and drafting decoded 27% faster on a
+highly predictable copy task. [docs/drafting.md](docs/drafting.md) has the measurements, the bugs found along the way,
 and how each build was checked.
 
 ## Behavior and limits
@@ -230,6 +232,7 @@ idle and normal memory pressure, and they write to new output directories under 
 .runtime/venv/bin/python -B checks/http_check.py      # end-to-end API on port 11542
 .runtime/venv/bin/python -B checks/cancel_check.py    # disconnects keep the worker loaded
 .runtime/venv/bin/python -B checks/decode_scaling.py .runtime/checks/speed            # drafting speed by prompt length
+.runtime/venv/bin/python -B checks/window_check.py .runtime/checks/window --speed     # drafting to the full 262K window (~1 hour)
 ```
 
 CI runs the unit tests, Python syntax checks and the patch pin checks on every push. It cannot run
