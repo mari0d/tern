@@ -51,8 +51,11 @@ flowchart LR
 
 For most people, Ollama is the better choice. It supports many models, it's easy to install, and in
 my own end-to-end coding-agent sessions it was **faster**: across 30 sessions of ten engineering
-tasks, Ollama's median session took 16.7 s against 20.8 s for Tern with drafting and 24.3 s for Tern
-without it. Ollama also generated answers faster (about 60 tokens/s against 52 for Tern with drafting).
+tasks, Ollama's median session took 13.6 s against 20.2 s for Tern with drafting and 26.5 s for Tern
+without it. Answers are generated at nearly the same speed (63 tokens/s against 58 for Tern with
+drafting). Much of the remaining gap is prompt reuse: Ollama also reuses user text across sessions,
+which Tern deliberately does not, and the benchmark repeats each task three times. All three passed a
+similar number of tasks (26, 24 and 26 of 30).
 
 I built Tern because I wanted properties for one model that a general-purpose runner doesn't aim for:
 

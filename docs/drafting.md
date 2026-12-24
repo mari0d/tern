@@ -88,8 +88,10 @@ prompt at 26.9 ms/token ordinary and 19.6 ms/token drafted on a cache hit, 27% f
 asks the model to copy text back, so drafting accepted 3,109 of 3,146 proposals; real work accepts
 fewer (about 88% in agent sessions). The cold prefill took 528 s, and MLX memory peaked at 38.3 GiB.
 
-In 30 end-to-end coding-agent sessions with an earlier corrected build, drafting cut Tern's median
-session time by 14.4%, from 24.3 s to 20.8 s.
+In 30 pairs of real coding-agent sessions (Qwen Code, ten tasks, three seeds, temperature 0.3),
+drafting cut Tern's median session from 26.5 s to 20.2 s and was faster in 24 pairs. It accepted 87.6%
+of proposals with no fallback. It passed 24 tasks against 26, a difference well within chance; pooled
+with an earlier 30-pair study, both modes passed 50 of 60.
 
 ## What exactness costs, and getting most of it back
 
