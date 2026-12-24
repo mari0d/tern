@@ -61,7 +61,7 @@ score vector and requires those to match too.
 | 2,045–2,049 input tokens | Identical output in every mode. The boundary step fires once at 2,046 and 2,047 |
 | 8K, 32K and 128K tool-use prompts | Identical output in every mode. Each requests the expected `read_file` call |
 | Traced 384-token runs at 8,139, 32,686, 65,458 and 131,024 input tokens | All 1,532 retained score vectors match ordinary decoding, cold and cached |
-| Full window: 255,887 input + 6,257 generated = 262,144 tokens | Identical tokens in every mode. All 6,256 retained score vectors match ordinary decoding, cold and cached |
+| Full window: 255,887 input + 6,257 generated = 262,144 tokens | Identical tokens in every mode. All 6,256 retained score vectors match ordinary decoding, cold and cached, before and after the two-row MXFP8 kernel |
 | Disconnect mid-request | The worker stops within about half a second and keeps its caches |
 
 The synthetic long prompts are fictional room-record conversations, frozen in
