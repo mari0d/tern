@@ -89,6 +89,27 @@ fewer (about 88% in agent sessions). The cold prefill took 528 s, and MLX memory
 In 30 end-to-end coding-agent sessions with an earlier corrected build, drafting cut Tern's median
 session time by 14.4%, from 24.3 s to 20.8 s.
 
+## What exactness costs
+
+`checks/kernel_cost.py` builds a temporary worker whose corrections can be switched per request,
+prefills each prompt once, and times 384-token drafted decodes on cache hits for each combination,
+three rounds in shuffled order. Time per verification round (decode time over tokens minus accepted
+drafts) separates kernel speed from changes in acceptance, which shift whenever output changes.
+
+| Per verification round | 8,139 tokens | 32,686 tokens | 131,024 tokens |
+|---|---:|---:|---:|
+| All corrections | 32.4 ms | 33.2 ms | 36.5 ms |
+| Stock MLX kernels | 27.7 ms | 28.3 ms | 31.7 ms |
+| Cost of exactness | +17% | +17% | +15% |
+| Without only the MXFP8 correction | −14% | −14% | −12% |
+| Without only the BF16 gemv redirect | 0% | 0% | −1% |
+| Without only the one-column fix | −1% | −1% | −1% |
+
+Nearly all of the cost is the MXFP8 correction, which keeps two-row products off `qmv_wide`, the
+kernel that reads each weight once for both rows. With stock kernels, drafting decoded at 14.9 to
+17.0 ms/token, but output differed from ordinary decoding at every length. A two-row MXFP8 kernel
+that shares weight reads while keeping each row's summation order could recover most of the cost.
+
 ## Limits
 
 - Exactness is checked, not proven. Another shape-dependent kernel choice could still exist. The
