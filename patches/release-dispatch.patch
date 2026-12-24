@@ -1,0 +1,204 @@
+--- a/matmul.cpp
++++ b/matmul.cpp
+@@ -16,6 +16,14 @@
+ #include "mlx/backend/metal/kernels/defines.h"
+ #include "mlx/backend/metal/kernels/steel/gemm/params.h"
+ #include "mlx/backend/metal/matmul.h"
++#include <atomic>
++
++// Tern runs one request per worker. The GPU submission thread reads the
++// selector while Swift owns the lifetime of this request's decode loop.
++std::atomic<bool> tern_verifying{false};
++extern "C" void tern_set_verifying(int enabled) {
++  tern_verifying.store(enabled != 0);
++}
+ #include "mlx/backend/metal/reduce.h"
+ #include "mlx/backend/metal/utils.h"
+ #include "mlx/primitives.h"
+@@ -1629,6 +1637,51 @@
+         /* int K = */ K,
+         /* std::vector<array>& copies = */ copies);
+   }
++  // Batch two BF16 vectors against one transposed weight matrix, with
++  // the same reduction per vector as an ordinary one-position decode.
++  if (M == 2 && N > 1 && !a_transposed && b_transposed &&
++      batch_size_out == 1 && a.dtype() == bfloat16 && a.flags().row_contiguous &&
++      tern_verifying.load()) {
++    return gemv(s, d, a, b, out, 1, N, K, 2, a_cols, b_cols, false, true,
++                copies, {2}, {static_cast<int64_t>(K)}, {0});
++  }
++  // One BF16 output column: reduce each row as the one-row dot product does.
++  // Bind each row by offset. A view of an input can't be a temporary.
++  if (M == 2 && N == 1 && batch_size_out == 1 && a.dtype() == bfloat16 &&
++      a.flags().row_contiguous && b.flags().row_contiguous &&
++      tern_verifying.load()) {
++    constexpr int thread_group_size = 512;
++    constexpr int items_per_thread = 32;
++    std::string kname = "dot_product_" + type_to_name(a);
++    concatenate(kname, "_it", items_per_thread, "_tg", thread_group_size,
++                "_sg", thread_group_size / 32);
++    auto kernel = d.get_kernel(kname);
++    int threads = (K + items_per_thread - 1) / items_per_thread;
++    int blocks = (threads + thread_group_size - 1) / thread_group_size;
++    array sums(out.shape(), float32, nullptr, {});
++    sums.set_data(allocator::malloc(sums.nbytes()));
++    copies.push_back(sums);
++    for (int row = 0; row < 2; row++) {
++      array partials({blocks}, float32, nullptr, {});
++      partials.set_data(allocator::malloc(partials.nbytes()));
++      copies.push_back(partials);
++      compute_encoder.set_compute_pipeline_state(kernel);
++      compute_encoder.set_input_array(a, 0, int64_t(row) * K * a.itemsize());
++      compute_encoder.set_input_array(b, 1);
++      compute_encoder.set_output_array(partials, 2);
++      compute_encoder.set_bytes(K, 3);
++      compute_encoder.dispatch_threads(
++          MTL::Size(size_t(blocks) * thread_group_size, 1, 1),
++          MTL::Size(thread_group_size, 1, 1));
++      array sum({1}, float32, nullptr, {});
++      sum.copy_shared_buffer(sums, {1}, sums.flags(), 1, row);
++      copies.push_back(sum);
++      all_reduce_dispatch(partials, sum, "sum", compute_encoder, d, s);
++    }
++    copy_gpu(sums, out, CopyType::Vector, s);
++    compute_encoder.add_temporaries(std::move(copies));
++    return;
++  }
+   // The wide gemv route streams the weight matrix once per <= 5 input
+   // vectors instead of running a row-padded GEMM tile.
+   if (!a_transposed && b_transposed &&
+--- a/quantized.cpp
++++ b/quantized.cpp
+@@ -7,6 +7,8 @@
+ #include "mlx/backend/metal/device.h"
+ #include "mlx/backend/metal/kernels.h"
+ #include "mlx/backend/metal/matmul.h"
++#include <atomic>
++extern std::atomic<bool> tern_verifying;
+ #include "mlx/backend/metal/reduce.h"
+ #include "mlx/backend/metal/unary.h"
+ #include "mlx/backend/metal/utils.h"
+@@ -2183,7 +2185,8 @@
+ 
+   // Small batch so route to qmv_wide, which reuses each weight group across the
+   // M vectors.
+-  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
++  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale &&
++      !(M == 2 && mode == "mxfp8" && tern_verifying.load())) {
+     qmv_wide(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+     return;
+   }
+--- a/Worker.swift
++++ b/Worker.swift
+@@ -160,6 +160,23 @@
+     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+         try model.newCache(parameters: parameters)
+     }
++}
++
++// The server writes a byte to this inherited pipe to stop the active request.
++// The worker drains it before each request, so a late byte never cancels the
++// next one. Release only.
++private let cancelFD = ProcessInfo.processInfo.environment["TERN_CANCEL_FD"].flatMap { Int32($0) }
++
++private func cancelRequested() -> Bool {
++    guard let fd = cancelFD else { return false }
++    var request = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
++    return poll(&request, 1, 0) > 0 && request.revents & Int16(POLLIN | POLLHUP) != 0
++}
++
++private func drainCancel() {
++    guard let fd = cancelFD else { return }
++    var buffer = [UInt8](repeating: 0, count: 64)
++    while cancelRequested() && read(fd, &buffer, buffer.count) > 0 {}
+ }
+ 
+ private func event(_ values: [String: Any]) throws {
+@@ -226,6 +243,11 @@
+     var logits = MLXArray(Float(0))
+     let prefillStart = Date()
+     for i in stride(from: reused, to: ids.count, by: Prefix.chunk) {
++        if cancelRequested() {
++            try event(["finish": "cancel", "count": 0, "reasoning": 0, "speculative": false,
++                       "cached": reused, "cache_result": outcome, "saved": prefix?.tokens.count ?? 0])
++            return
++        }
+         let end = min(ids.count, i + Prefix.chunk)
+         if drafter != nil {
+             var state = LMOutput.State()
+@@ -250,6 +272,23 @@
+         if end == boundary { savePrivate() }
+         try event(["processed": end])
+     }
++    // The release-only C bridge selects the serial reduction order on
++    // two-position BF16 and MXFP8 products. Never change prompt prefill.
++    // MLX reads the selector when it encodes work, not when it builds the
++    // graph, so settle all work on both sides of each change.
++    let verifying = drafter != nil
++    if verifying {
++        eval(logits, storage.cache)
++        Stream.gpu.synchronize()
++        tern_set_verifying(1)
++    }
++    defer {
++        if verifying {
++            eval(storage.cache)
++            Stream.gpu.synchronize()
++            tern_set_verifying(0)
++        }
++    }
+     var iterator: MTPSpeculativeTokenIterator?
+     if let drafter {
+         let greedy = request.temperature == 0 || request.topK == 1
+@@ -263,6 +302,8 @@
+         iterator = try MTPSpeculativeTokenIterator(input: LMInput(tokens: MLXArray(ids)),
+             mainModel: PreparedTarget(model: model, logits: logits, streams: streams),
+             drafter: drafter, mainCacheStorage: timeline, parameters: parameters, blockSize: 2)
++        // Dense attention holds at most indexer_budget keys per forward pass.
++        iterator?.ternAttentionBoundary = try read("config", Qwen4ExpConfiguration.self).text.indexerBudget
+         guard timeline.processedTokenCount == ids.count else { throw DraftError.invalidPrefill }
+         if let saved = prefix {
+             prefix = Prefix(session: saved.session, tokens: saved.tokens, storage: timeline,
+@@ -271,6 +312,7 @@
+         streams.removeAll()
+     }
+     var metrics: [String: Any] = [
++        "verification_dispatch": verifying ? "serial_reductions" : "off",
+         "speculative": iterator != nil,
+         "sampler": sampler.rawValue, "cached": reused, "cache_result": outcome, "saved": prefix?.tokens.count ?? 0,
+         "shared_saved": shareAt > 0 ? (shared?.tokens.count ?? 0) : 0,
+@@ -312,8 +354,10 @@
+                 try event(["token": id])
+             }
+         }
+-        if end || step == request.limit {
++        let stop = !end && cancelRequested()
++        if end || stop || step == request.limit {
+             if let iterator {
++                metrics["verification_boundary_steps"] = iterator.ternBoundarySteps
+                 metrics["draft_proposed"] = iterator.proposedCount
+                 metrics["draft_accepted"] = iterator.acceptedCount
+                 metrics["draft_fallback"] = iterator.passthroughReason
+@@ -321,7 +365,7 @@
+                 // the prompt checkpoint, including all recurrent leaves.
+                 discardSpeculativePromptCacheCheckpoints(storage.cache)
+             }
+-            metrics["finish"] = end ? "stop" : "length"
++            metrics["finish"] = end ? "stop" : (stop ? "cancel" : "length")
+             metrics["count"] = step
+             metrics["decode_seconds"] = -decodeStart.timeIntervalSinceNow
+             metrics["reasoning"] = hidden
+@@ -336,11 +380,12 @@
+ func serve(_ model: Qwen4ExpModel) throws {
+     eval(model)
+     Memory.clearCache()
+-    try event(["ready": true, "supports_speculative": true])
++    try event(["ready": true, "supports_speculative": true, "supports_cancel": cancelFD != nil])
+     var prefix: Prefix?
+     var shared: SharedPrefix?
+     var drafter: Qwen4ExpMTPDraftModel?
+     while let line = readLine() {
++        drainCancel()
+         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
+         if request.speculative == true && drafter == nil { drafter = try loadDrafter(model) }
+         try generate(request, model: model, drafter: request.speculative == true ? drafter : nil,

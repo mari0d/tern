@@ -1,0 +1,397 @@
+"""Tern, a local Qwen4 endpoint with shared system and tool prefixes for cached sessions."""
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import select
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from tokenizers.decoders import DecodeStream
+from chat import MODEL, WINDOW, parse_calls, prepare, require
+
+from model import stage_drafter, stage_weights, tokenizer
+
+HERE = Path(__file__).resolve().parent
+RUNTIME = HERE/'.runtime'
+PROBE = HERE/'probe'
+
+
+def check_idle():
+    conn = HTTPConnection('127.0.0.1',11434,timeout=2)
+    try:
+        conn.request('GET','/api/ps')
+        resident = json.load(conn.getresponse())['models']
+    except ConnectionRefusedError:
+        resident = False  # Ollama itself is optional.
+    except (OSError,ValueError,KeyError,TypeError):
+        # A stalled Ollama may be loading a model. Report it, never mistake
+        # its timeout for the client hanging up.
+        raise RuntimeError('Ollama did not answer the resident-model check') from None
+    finally:
+        conn.close()
+    if resident:
+        raise RuntimeError('Ollama has a resident model. Wait for it to expire.')
+    if int(subprocess.check_output(['sysctl','-n','kern.memorystatus_vm_pressure_level']))!=1:
+        raise RuntimeError('Mac memory pressure is elevated')
+
+
+class Engine:
+    def __init__(self, view, *, release=True):
+        self.view = view
+        self.worker = RUNTIME/('worker-release' if release else 'worker')
+        self.speculative_supported = False
+        self.proc = None
+        self.cancel_fd = None
+        self.lock = threading.Lock()
+        self.status = dict(phase='unloaded')
+        self.last = None
+        self.idle_since = time.monotonic()
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc = None
+        if self.cancel_fd is not None:
+            os.close(self.cancel_fd)
+            self.cancel_fd = None
+        self.status = dict(phase='unloaded')
+
+    def cancel(self, events, timeout=120):
+        """Stop the active generation and keep the worker and its caches.
+
+        The worker checks between prefill chunks and decode steps. One chunk of
+        a very long prompt takes about a second. Kill the worker if it fails
+        to finish in time or cannot be cancelled."""
+        proc = self.proc
+        if proc is not None and self.status.get('phase')=='idle':
+            return  # The worker already finished. Its next request drains nothing.
+        if proc is None or self.cancel_fd is None:
+            return self.close()
+        timer = threading.Timer(timeout,proc.kill)
+        try:
+            os.write(self.cancel_fd,b'x')
+            timer.start()
+            for event in events:
+                if 'finish' in event:
+                    return
+        except Exception:
+            pass
+        finally:
+            timer.cancel()
+        self.close()
+
+    def generate(self, request):
+        check_idle()
+        started = time.monotonic()
+        size = len(request['tokens'])
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.status = dict(phase='loading')
+            read_end, self.cancel_fd = os.pipe()
+            try:
+                self.proc = subprocess.Popen([self.worker,self.view,'serve'],
+                                             stdin=subprocess.PIPE,stdout=subprocess.PIPE,pass_fds=(read_end,),
+                                             env=dict(os.environ,TERN_CANCEL_FD=str(read_end)))
+            finally:
+                os.close(read_end)
+            ready = json.loads(self.proc.stdout.readline())
+            if not ready['ready']:
+                raise RuntimeError('Worker unavailable')
+            if not ready.get('supports_cancel'):
+                # The debug worker cannot stop early. Cancelling it means a reload.
+                os.close(self.cancel_fd)
+                self.cancel_fd = None
+            # The debug worker has stock kernels and no attention-boundary step.
+            self.speculative_supported = (ready.get('supports_speculative',False)
+                                          and self.worker.name=='worker-release')
+        if request.get('speculative') and not self.speculative_supported:
+            raise RuntimeError('Speculative decoding needs the corrected release worker')
+        self.status = dict(phase='prefill',input=size,processed=0,cached=0)
+        try:
+            self.proc.stdin.write(json.dumps(request).encode()+b'\n')
+            self.proc.stdin.flush()
+        except OSError:
+            raise RuntimeError('Worker terminated') from None
+        last_check = time.monotonic()
+        for line in self.proc.stdout:
+            now = time.monotonic()
+            if now-last_check>10:
+                check_idle()
+                last_check = now
+            if 'finish' in (event:=json.loads(line)):
+                if (request.get('speculative') and event['finish']!='cancel'
+                        and event.get('verification_dispatch')!='serial_reductions'):
+                    # A release binary from before the kernel correction.
+                    raise RuntimeError('Rebuild the Tern release worker for corrected speculative decoding')
+                self.last = dict(event,input=size,seconds=round(now-started,3))
+                print(json.dumps(self.last),flush=True)
+                self.status = dict(phase='idle',saved=event['saved'])
+                self.idle_since = now
+                yield event
+                return
+            if 'processed' in event:
+                self.status.update(event)
+            else:
+                self.status.update(phase='decode')
+                if 'thinking_tokens' in event:
+                    self.status.update(event)
+            yield event
+        raise RuntimeError('Worker terminated')
+
+
+class ClientGone(Exception):
+    """The client closed its connection during generation."""
+
+
+class ToolCallError(RuntimeError):
+    """The model finished normally but its tool call could not be parsed."""
+
+
+def completion(events, tok, schemas, emit):
+    decoder = DecodeStream(skip_special_tokens=False)
+    content, tool = [], []
+    for event in events:
+        if 'finish' in event:
+            calls = []
+            if tool and event['finish']=='stop':
+                try:
+                    calls = parse_calls(tok.decode(tool,skip_special_tokens=False),schemas)
+                except Exception:
+                    raise ToolCallError('the model produced an invalid tool call') from None
+                for index, call in enumerate(calls):
+                    emit(dict(tool_calls=[dict(index=index,**call)]))
+            msg = dict(role='assistant',content=''.join(content))
+            if calls:
+                msg['tool_calls'] = calls
+            return msg, ('tool_calls' if calls else event['finish']), event
+        if 'token' not in event:
+            emit(None)
+            continue
+        token = event['token']
+        if tool or (token==248058 and schemas):
+            tool.append(token)
+            emit(None)
+        else:
+            text = decoder.step(tok,token)
+            if text:
+                content.append(text)
+                emit(dict(content=text))
+    raise RuntimeError('Missing end of generation')
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def reply(self, code, data):
+        raw = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def authorized(self):
+        if self.headers.get('Origin') or not secrets.compare_digest(
+                self.headers.get('Authorization','').encode(),self.server.auth):
+            self.reply(401,dict(error=dict(message='local key required')))
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.authorized():
+            return
+        if self.path=='/v1/models':
+            return self.reply(200,dict(object='list',data=[dict(id=MODEL,object='model',
+                                   owned_by='local',created=0,context_length=WINDOW)]))
+        if self.path=='/health':
+            engine = self.server.engine
+            return self.reply(200,dict(model=MODEL,mode='opt-in',worker=engine.worker.name,
+                                       shared_prefix=self.server.shared_prefix,speculative=self.server.speculative,
+                                       status=engine.status,last=engine.last))
+        self.reply(404,{})
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        if self.path not in ('/v1/chat/completions','/cache/clear'):
+            return self.reply(404,{})
+        engine = self.server.engine
+        if not engine.lock.acquire(False):
+            return self.reply(429,dict(error=dict(message='one request already active')))
+        self.streaming = False
+        self.events = None
+        try:
+            if self.path=='/cache/clear':
+                engine.close()
+                engine.last = None
+                return self.reply(200,dict(cleared=True))
+            try:
+                self.connection.settimeout(30)
+                n = int(self.headers.get('Content-Length','0'))
+                require(0<n<=16*1024*1024 and not self.headers.get('Transfer-Encoding'),'size')
+                data = json.loads(self.rfile.read(n))
+                request,schemas = prepare(data,self.server.tok,shared_prefix=self.server.shared_prefix)
+                draft = data.get('tern_speculative',self.server.speculative)
+                require(type(draft) is bool,'invalid speculation flag')
+                if draft:
+                    if not self.server.speculative:
+                        return self.reply(400,dict(error=dict(message='Start Tern with --speculative first')))
+                    if request['sampler']=='ollama' and request['temperature']>0 and request['topK']>1:
+                        return self.reply(400,dict(error=dict(message=
+                            'Use the native sampler for speculation or set tern_speculative to false')))
+                    request['speculative'] = True
+            except (TypeError,ValueError,KeyError,AttributeError,RecursionError):
+                return self.reply(400,dict(error=dict(message='invalid or unsupported Qwen4 request')))
+            self.respond(data,request,schemas)
+        except (BrokenPipeError,ConnectionResetError,TimeoutError,ClientGone):
+            # The client left or stopped reading. Keep the loaded worker.
+            if self.events is not None:
+                engine.cancel(self.events)
+        except Exception as exc:
+            if not isinstance(exc,ToolCallError):
+                engine.close()
+            print('request failed:',type(exc).__name__,flush=True)
+            message = str(exc) if isinstance(exc,RuntimeError) else 'generation or tool parsing failed'
+            if self.streaming:
+                self.sse(dict(error=dict(message=message)))
+            else:
+                self.reply(503,dict(error=dict(message=message)))
+        finally:
+            engine.lock.release()
+
+    def client_gone(self):
+        """True once the peer has closed. Non-streaming replies write nothing
+        until the end, so poll the socket instead of waiting for a write error."""
+        try:
+            if not select.select([self.connection],[],[],0)[0]:
+                return False
+            return self.connection.recv(1,socket.MSG_PEEK)==b''
+        except (OSError,ValueError):
+            return True
+
+    def sse(self, packet):
+        self.wfile.write(b'data: '+json.dumps(packet).encode()+b'\n\n')
+
+    def respond(self,data,request,schemas):
+        base = dict(id='chatcmpl-'+secrets.token_hex(10),created=int(time.time()),model=MODEL)
+        def chunk(delta,finish=None):
+            self.sse(dict(**base,object='chat.completion.chunk',
+                          choices=[dict(index=0,delta=delta,finish_reason=finish)]))
+        probed = time.monotonic()
+        def emit(delta):
+            nonlocal probed
+            if time.monotonic()-probed>0.5:
+                probed = time.monotonic()
+                if self.client_gone():
+                    raise ClientGone()
+            if self.streaming:
+                if delta is None:
+                    self.wfile.write(b': progress\n\n')
+                else:
+                    chunk(delta)
+        if data.get('stream'):
+            self.send_response(200)
+            self.send_header('Content-Type','text/event-stream')
+            self.send_header('Cache-Control','no-cache')
+            self.end_headers()
+            self.streaming = True
+            chunk(dict(role='assistant'))
+        events = self.events = self.server.engine.generate(request)
+        msg,finish,last = completion(events,self.server.tok,schemas,emit)
+        n = len(request['tokens'])
+        usage = dict(prompt_tokens=n,completion_tokens=last['count'],total_tokens=n+last['count'],
+                     prompt_tokens_details=dict(cached_tokens=last.get('cached',0)),
+                     completion_tokens_details=dict(reasoning_tokens=last['reasoning']))
+        if self.streaming:
+            chunk({},finish)
+            if (data.get('stream_options') or {}).get('include_usage'):
+                self.sse(dict(**base,object='chat.completion.chunk',choices=[],usage=usage))
+            self.wfile.write(b'data: [DONE]\n\n')
+        else:
+            self.reply(200,dict(**base,object='chat.completion',usage=usage,
+                                choices=[dict(index=0,message=msg,finish_reason=finish)]))
+
+
+class LocalServer(ThreadingHTTPServer):
+    def service_actions(self):
+        e = self.engine
+        if e.proc and time.monotonic()-e.idle_since>self.idle and e.lock.acquire(False):
+            try:
+                if time.monotonic()-e.idle_since>self.idle:
+                    e.close()
+            finally:
+                e.lock.release()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port',type=int,default=11541)
+    parser.add_argument('--speculative',action='store_true',
+                        help='enable experimental MLX Qwen4 drafting (default: off)')
+    parser.add_argument('--shared-prefix',action=argparse.BooleanOptionalAction,default=True,
+                        help='reuse matching system and tool prefixes across cached sessions (default: on)')
+    parser.add_argument('--idle',type=int,default=90)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--release',action='store_true',help='run the optimized worker (default)')
+    mode.add_argument('--debug',dest='release',action='store_false',help='run the worker built by build.sh --debug')
+    parser.set_defaults(release=True)
+    args = parser.parse_args(argv)
+    if args.speculative and not args.release:
+        parser.error('--speculative needs the corrected release worker, not --debug')
+    if not os.access(RUNTIME/('worker-release' if args.release else 'worker'),os.X_OK):
+        build = './build.sh' + ('' if args.release else ' --debug')
+        parser.error('Build the selected worker first with '+build)
+    return args
+
+
+def main():
+    args = parse_args()
+    os.umask(0o077)
+    expected = json.loads((PROBE/'origin.json').read_text())['shader_sha256']
+    with (RUNTIME/'mlx.metallib').open('rb') as f:
+        require(hashlib.file_digest(f,'sha256').hexdigest()==expected,'shader mismatch')
+    with tempfile.TemporaryDirectory(dir=RUNTIME) as tmp, LocalServer(('127.0.0.1',args.port),Handler) as s:
+        view = Path(tmp)/'weights'
+        stage_weights(view)
+        if args.speculative:
+            stage_drafter(view)
+        s.tok = tokenizer()
+        s.engine = Engine(view,release=args.release)
+        s.idle = args.idle
+        s.shared_prefix = args.shared_prefix
+        s.speculative = args.speculative
+        key = secrets.token_hex(32)
+        s.auth = ('Bearer '+key).encode()
+        path = RUNTIME/f'key-{s.server_port}'
+        path.write_text(key)
+        signal.signal(signal.SIGTERM,signal.default_int_handler)
+        signal.signal(signal.SIGHUP,signal.default_int_handler)
+        try:
+            print(f'Tern ready at http://127.0.0.1:{s.server_port}/v1',flush=True)
+            s.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            path.unlink(missing_ok=True)
+            s.engine.close()
+
+
+if __name__=='__main__':
+    main()

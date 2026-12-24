@@ -1,0 +1,37 @@
+--- a/MTPSpeculativeTokenIterator.swift
++++ b/MTPSpeculativeTokenIterator.swift
+@@ -83,6 +83,14 @@
+ /// per-stream drafter cache are passed as parameters to `draftBlock(...)` so
+ /// drafter instances are safe to share across iterators).
+ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
++
++    // Tern's pinned Qwen4 model switches from dense to sparse attention once
++    // a forward pass holds more than this many keys. A verification round
++    // uses the algorithm of its last row, so a round straddling the switch
++    // would evaluate its earlier rows with the wrong one. Other clients
++    // leave this unset.
++    package var ternAttentionBoundary: Int? = nil
++    package private(set) var ternBoundarySteps = 0
+ 
+     var y: LMInput.Text
+ 
+@@ -604,7 +612,18 @@
+         discardSpeculativePromptCacheCheckpoints(mainCache)
+ 
+         let roundStart = ContinuousClock.now
+-        let drafts = (blockSizer?.blockSize ?? blockSize) - 1
++        var drafts = (blockSizer?.blockSize ?? blockSize) - 1
++        if let boundary = ternAttentionBoundary, drafts > 0 {
++            // The round's rows hold first ... first + drafts keys. Shorten it
++            // so that every row stays on the side of the boundary a serial
++            // decode would use. Zero drafts reuse the one-token path so that
++            // the target and stateful drafter advance together.
++            let first = mainCacheStorage.processedTokenCount + 1
++            if first <= boundary && boundary < first + drafts {
++                drafts = boundary - first
++                ternBoundarySteps += 1
++            }
++        }
+ 
+         // A speculative round can emit up to `numDraft + 1` tokens: the
+         // accepted draft prefix plus the verifier's correction/bonus token.

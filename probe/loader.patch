@@ -1,0 +1,161 @@
+diff --git a/Libraries/MLXLMCommon/ChatSession.swift b/Libraries/MLXLMCommon/ChatSession.swift
+index f7339d2..429ea63 100644
+--- a/Libraries/MLXLMCommon/ChatSession.swift
++++ b/Libraries/MLXLMCommon/ChatSession.swift
+@@ -1472,6 +1472,9 @@ public final class ChatSession {
+         transformer: T,
+         transform: @Sendable @escaping (T.Handler.Output) -> R?
+     ) -> AsyncThrowingStream<R, Error> {
++        #if true
++        fatalError("No ChatSession in the isolated room probe")
++        #else
+         let (stream, continuation) = AsyncThrowingStream<R, Error>.makeStream()
+         let steering = SteeringControl()
+         steeringRequests.register(steering)
+@@ -2636,6 +2639,7 @@ public final class ChatSession {
+         }
+ 
+         return stream
++        #endif
+     }
+ 
+     /// Produces a streaming response to a prompt.
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index d89a607..cda599c 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -14,6 +14,12 @@ import Foundation
+ import MLX
+ import MLXNN
+ 
++// The single-threaded synthetic probe retains only the final row of each layer.
++package enum RoomTrace {
++    nonisolated(unsafe) package static var lookup: ((MLXArray, MLXArray) -> MLXArray)?
++    nonisolated(unsafe) package static var rows: [MLXArray]? = nil
++}
++
+ // MARK: - Configuration
+ 
+ public struct Qwen4ExpConfiguration: Codable, Sendable {
+@@ -1337,7 +1343,7 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+                 argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+             topLogits = takeAlong(logits, indices, axis: -1)
+         }
+-        if let residual,
++        if let residual, !(switchMLP.gateProj is QuantizedSwitchLinear),
+             qwen4ExpSupportsMoEDecode(
+                 x, indices: indices, logits: topLogits, hyper: residual.hyper,
+                 inject: residual.inject, streams: residual.connection.hc),
+@@ -1690,6 +1696,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
+     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
+ 
+     // Not parameters: rebuilt from the config, checked in `prepareCheckpoint`.
++    @ParameterInfo(key: "shard_scales") var shardScales: MLXArray
+     let _mults: MLXArray
+     let _sizes: MLXArray
+     let _offsets: MLXArray
+@@ -1706,13 +1713,14 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             from: args.ngramVocabSizeBase, skipping: pleLayerIndex * ngramHeads,
+             count: ngramHeads)
+         headVocabSizes = sizes
+-        _ngramEmbedding.wrappedValue = sizes.map {
++        _ngramEmbedding.wrappedValue = RoomTrace.lookup != nil ? [] : sizes.map {
+             Embedding(embeddingCount: $0, dimensions: headDim)
+         }
+ 
+         let multipliers = Qwen4ExpNGramHash.multipliers(
+             vocabularySize: args.vocabularySize, ngramSize: ngramSize,
+             seed: args.seed + Qwen4ExpNGramHash.layerSeedPrime * pleLayerIndex)
++        self._shardScales.wrappedValue = MLXArray.ones([128])
+         self.multipliers = multipliers
+         _mults = MLXArray(multipliers)
+         _sizes = MLXArray(sizes.map(Int64.init))
+@@ -1755,14 +1763,6 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
+         }
+ 
+-        if ngramSize >= 2,
+-            qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
+-        {
+-            return qwen4ExpNGramEmbedding(
+-                history: history, tables: ngramEmbedding, multipliers: multipliers,
+-                sizes: headVocabSizes, ngramSize: n, headsPerNgram: headsPerNgram,
+-                eos: eosTokenId)
+-        }
+         let tokens = ngramTokens(history.asType(.int64))
+ 
+         // Step s gives the hash of the (s+1)-gram.
+@@ -1774,9 +1774,17 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             rows.append(mixed[.ellipsis, .newAxis] % _sizes[lo ..< (lo + headsPerNgram)])
+         }
+         let hashed = concatenated(rows, axis: -1)
++        if let lookup = RoomTrace.lookup {
++            return lookup(hashed + _offsets, shardScales)
++        }
+ 
+         return concatenated(
+-            ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
++            ngramEmbedding.enumerated().map { h, table in
++                let index = hashed[.ellipsis, h]
++                let shard = (index + _offsets[h]).floorDivide(1_250_028)
++                let rows = table(index)
++                return (rows * shardScales[shard][.ellipsis, .newAxis]).asType(rows.dtype)
++            },
+             axis: -1)
+     }
+ 
+@@ -2158,6 +2166,9 @@ package final class Qwen4ExpModelInner: Module {
+             h = layer(
+                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+                 checkpointAfter: checkpointAfter)
++            if RoomTrace.rows != nil {
++                RoomTrace.rows?.append(h[0, -1, 0...].asType(.float32))
++            }
+         }
+         return (hyperConnectionMixer(h).mixed, h)
+     }
+diff --git a/Libraries/MLXLMCommon/SwitchLayers.swift b/Libraries/MLXLMCommon/SwitchLayers.swift
+index 8027357..af72f1f 100644
+--- a/Libraries/MLXLMCommon/SwitchLayers.swift
++++ b/Libraries/MLXLMCommon/SwitchLayers.swift
+@@ -478,6 +478,7 @@ open class SwitchLinear: Module, Quantizable {
+ }
+ 
+ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
++    @ParameterInfo(key: "global_scale") var globalScale: MLXArray
+     @ModuleInfo(key: "scales") var scales: MLXArray
+     @ModuleInfo(key: "biases") var biases: MLXArray?
+ 
+@@ -495,6 +496,8 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
+         let (quantizedWeight, scales, biases) = MLX.quantized(
+             other.weight, groupSize: groupSize, bits: bits, mode: mode)
+ 
++        precondition(mode == .nvfp4)
++        self._globalScale.wrappedValue = MLXArray.ones([other.numExperts])
+         self._scales.wrappedValue = scales
+         self._biases.wrappedValue = biases
+ 
+@@ -518,6 +521,7 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
+             groupSize: self.groupSize,
+             bits: self.bits,
+             mode: mode,
++            globalScale: globalScale,
+             sortedIndices: sortedIndices
+         )
+ 
+diff --git a/Package.swift b/Package.swift
+index bb30153..56de5dc 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -81,6 +81,11 @@ let package = Package(
+         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
+     ],
+     targets: [
++        .executableTarget(name: "RoomProbe", dependencies: [
++            "MLXLLM", "MLXLMCommon",
++            .product(name: "MLX", package: "mlx-swift"),
++            .product(name: "MLXNN", package: "mlx-swift")
++        ], path: "RoomProbe"),
+         .target(
+             name: "MLXLLM",
+             dependencies: [

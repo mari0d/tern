@@ -1,0 +1,6 @@
+{
+  "wheel": "mlx_metal-0.32.5-py3-none-macosx_27_0_arm64.whl",
+  "sha256": "4dc95a2960b5431ceb8f6a1bd7621449c09b71c43a4b864c92dbbf7ec8e01570",
+  "member": "mlx/lib/mlx.metallib",
+  "shader_sha256": "5871f53317992c3c325c9079cecb9554bf4fe25c8060b1aa42ca847ddd8b747e"
+}

@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+here="$(cd "$(dirname "$0")/.." && pwd)"
+python="$here/.runtime/venv/bin/python"
+usage() {
+    cat <<'HELP'
+Tern: a local Swift/MLX server for one pinned Qwen4 checkpoint
+
+  bin/tern serve  [--debug | --release] [--port PORT] [--idle SECONDS]
+                  [--shared-prefix | --no-shared-prefix] [--speculative]
+  bin/tern status [--port PORT]   current phase, cache result and last request metrics
+  bin/tern clear  [--port PORT]   unload the worker and clear both prompt caches
+
+The server listens on 127.0.0.1 (default port 11541) and speaks a subset of the
+OpenAI Chat Completions API. The bearer key is in .runtime/key-PORT.
+serve --speculative enables multi-token-prediction drafting (opt-in).
+HELP
+}
+case "${1:-}" in
+    --help|-h|'') usage; exit 0 ;;
+    serve|status|clear) command="$1"; shift ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [ ! -x "$python" ]; then
+    echo "Set up Tern first. See $here/README.md" >&2
+    exit 1
+fi
+case "$command" in
+    serve) exec "$python" -B "$here/server.py" "$@" ;;
+    status) exec "$python" -B "$here/api.py" status "$@" ;;
+    clear) exec "$python" -B "$here/api.py" clear "$@" ;;
+esac

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # A minimal model store: only the pinned manifest and tokenizer, fetched by digest.
+      OLLAMA_MODELS: /tmp/ollama
+      MANIFEST: 8669a5d169d3bcf633bb3b7fa6e2cfde3ec41d81468e213e4a1738958d256d91
+      TOKENIZER: acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Syntax check
+        run: python -m compileall -q server.py chat.py api.py model.py build_release.py checks tests
+      - name: Cache the pinned tokenizer
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ollama
+          key: qwen4-${{ env.MANIFEST }}-${{ env.TOKENIZER }}
+      - name: Fetch the pinned manifest and tokenizer
+        run: |
+          mkdir -p "$OLLAMA_MODELS/blobs"
+          for digest in "$MANIFEST" "$TOKENIZER"; do
+            out="$OLLAMA_MODELS/blobs/sha256-$digest"
+            if [ ! -f "$out" ]; then
+              curl -fsSL --retry 3 -o "$out" "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:$digest"
+            fi
+            echo "$digest  $out" | sha256sum -c -
+          done
+      - name: Unit tests
+        run: python -B -m unittest discover -s tests -t . -v
+
+  source-pins:
+    name: Upstream pins and patches
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B checks/source_pins.py
