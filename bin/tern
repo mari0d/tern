@@ -8,6 +8,7 @@ Tern: a local Swift/MLX server for one pinned Qwen4 checkpoint
 
   bin/tern serve  [--debug | --release] [--port PORT] [--idle SECONDS]
                   [--shared-prefix | --no-shared-prefix] [--speculative | --no-speculative]
+                  [--notify | --no-notify]
   bin/tern status [--port PORT]   current phase, cache result and last request metrics
   bin/tern clear  [--port PORT]   unload the worker and clear both prompt caches
 

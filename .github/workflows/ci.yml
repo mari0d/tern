@@ -24,7 +24,7 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - name: Syntax check
-        run: python -m compileall -q server.py chat.py api.py model.py build_release.py checks tests
+        run: python -m compileall -q server.py chat.py api.py model.py memory.py build_release.py checks tests
       - name: Cache the pinned tokenizer
         uses: actions/cache@v4
         with:

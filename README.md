@@ -217,7 +217,10 @@ and how each build was checked.
   and its caches stay loaded.
 - **Low memory.** Tern checks memory pressure before each request and about every 10 seconds during
   it. If macOS reports more than normal pressure, Tern stops the request, unloads the model and
-  returns an error saying so. `bin/tern status` shows the last failure under `error` until a request succeeds.
+  returns an error saying so. It tries to warn you first, with a macOS notification, when a prompt
+  looks too large for the memory left or when memory runs low during a reply. The thresholds were
+  measured on a 48 GiB Mac. Turn notifications off with `serve --no-notify`. `bin/tern status` shows the
+  warning under `memory_warning`, and the last failure under `error` until a request succeeds.
 - **Logs** contain counts, timings and Tern's own error messages only. The server never stores prompts or responses.
 - **Long prompts are slow to start.** A cold 131K-token prompt took about 4 minutes to prefill, and a
   full 256K window about 9 minutes. The prompt caches exist to avoid repeating that work.
@@ -253,7 +256,7 @@ the GPU checks.
 
 | Path | Contents |
 |---|---|
-| `server.py`, `chat.py`, `api.py`, `model.py` | HTTP server, Qwen4 chat template and tool-call parser, client helper, pinned model staging |
+| `server.py`, `chat.py`, `api.py`, `model.py`, `memory.py` | HTTP server, Qwen4 chat template and tool-call parser, client helper, pinned model staging, low-memory warning |
 | `Worker.swift` | Request loop, prompt caches, samplers and drafting in the worker |
 | `probe/` | Model loader entry point, n-gram table mapping, loader patch and build pins |
 | `patches/` | Release-only changes to MLX's verification kernels and the mlx-swift-lm draft iterator |

@@ -18,6 +18,7 @@ from pathlib import Path
 from tokenizers.decoders import DecodeStream
 from chat import MODEL, WINDOW, parse_calls, prepare, require
 
+from memory import Watch
 from model import stage_drafter, stage_weights, tokenizer
 
 HERE = Path(__file__).resolve().parent
@@ -60,6 +61,7 @@ class Engine:
         self.proc = None
         self.cancel_fd = None
         self.error = None
+        self.memory = Watch()
         self.lock = threading.Lock()
         self.status = dict(phase='unloaded')
         self.last = None
@@ -109,6 +111,7 @@ class Engine:
         check_idle()
         started = time.monotonic()
         size = len(request['tokens'])
+        self.memory.start(size,loaded=self.proc is not None and self.proc.poll() is None)
         if self.proc is None or self.proc.poll() is not None:
             self.close()
             self.status = dict(phase='loading')
@@ -140,6 +143,7 @@ class Engine:
         last_check = time.monotonic()
         for line in self.proc.stdout:
             now = time.monotonic()
+            self.memory.poll()
             if now-last_check>10:
                 check_idle()
                 last_check = now
@@ -234,7 +238,8 @@ class Handler(BaseHTTPRequestHandler):
             engine = self.server.engine
             return self.reply(200,dict(model=MODEL,mode='opt-in',worker=engine.worker.name,
                                        shared_prefix=self.server.shared_prefix,speculative=self.server.speculative,
-                                       status=engine.status,error=engine.error,last=engine.last))
+                                       status=engine.status,error=engine.error,
+                                       memory_warning=engine.memory.warning,last=engine.last))
         self.reply(404,{})
 
     def do_POST(self):
@@ -364,6 +369,8 @@ def parse_args(argv=None):
     parser.add_argument('--shared-prefix',action=argparse.BooleanOptionalAction,default=True,
                         help='reuse matching system and tool prefixes across cached sessions (default: on)')
     parser.add_argument('--idle',type=int,default=90)
+    parser.add_argument('--notify',action=argparse.BooleanOptionalAction,default=True,
+                        help='show a macOS notification when memory runs low (default: on)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--release',action='store_true',help='run the optimized worker (default)')
     mode.add_argument('--debug',dest='release',action='store_false',help='run the worker built by build.sh --debug')
@@ -392,6 +399,7 @@ def main():
             stage_drafter(view)
         s.tok = tokenizer()
         s.engine = Engine(view,release=args.release)
+        s.engine.memory.notifications = args.notify
         s.idle = args.idle
         s.shared_prefix = args.shared_prefix
         s.speculative = args.speculative
