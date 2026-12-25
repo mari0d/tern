@@ -260,6 +260,45 @@ class ServerTests(unittest.TestCase):
         h.do_POST()
         h.server.engine.close.assert_called_once()
 
+    def test_pressure_must_last(self):
+        from server import MemoryPressure, PressureGuard
+        def run(levels, step=2):
+            guard = PressureGuard()
+            for i,level in enumerate(levels):
+                with patch('server.pressure_level',return_value=level), \
+                        patch('server.time.monotonic',return_value=100+step*i):
+                    guard.elevated()
+        run([1,2,2,1]*20)
+        run([2]*16)  # Exactly 30 seconds is still tolerated.
+        run([2]*15+[1]+[2]*15)
+        for levels in ([2]*17,[1,1,4]):
+            with self.assertRaises(MemoryPressure):
+                run(levels)
+
+    def test_waits_for_pressure_to_clear(self):
+        ready = json.dumps(dict(ready=True)).encode()+b'\n'
+        done = json.dumps(dict(finish='stop',saved=0,count=1)).encode()+b'\n'
+        engine = Engine('view')
+        proc = Mock(stdout=io.BytesIO(ready+done))
+        with patch('server.check_ollama'), patch('server.pressure_level',side_effect=[2,2,1]), \
+                patch('server.time.sleep'), patch('builtins.print'), patch.object(engine.memory,'start'), \
+                patch('server.subprocess.Popen',return_value=proc) as spawn:
+            events = engine.generate(dict(tokens=[1]))
+            self.assertEqual(next(events),dict(waiting=True))
+            self.assertEqual(engine.status['phase'],'waiting')
+            spawn.assert_not_called()
+            self.assertEqual(list(events)[-1]['finish'],'stop')
+        # A client that leaves while waiting must not start its request later.
+        engine = Engine('view')
+        with patch('server.check_ollama'), patch('server.pressure_level',return_value=2), \
+                patch('server.subprocess.Popen') as spawn:
+            events = engine.generate(dict(tokens=[1]))
+            next(events)
+            engine.cancel(events)
+            self.assertEqual(list(events),[])
+            self.assertEqual(engine.status['phase'],'unloaded')
+            spawn.assert_not_called()
+
     def test_memory_pressure_is_explained(self):
         from server import MemoryPressure
         def interrupted():
@@ -312,7 +351,8 @@ class ServerTests(unittest.TestCase):
             proc = Mock(stdout=io.BytesIO(ready+json.dumps(row).encode()+b'\n'))
             proc.poll.return_value = None
             engine = Engine('view',release=release)
-            with patch('server.check_idle'), patch('server.subprocess.Popen',return_value=proc), \
+            with patch('server.check_ollama'), patch('server.pressure_level',return_value=1), \
+                    patch('server.subprocess.Popen',return_value=proc), \
                     patch('builtins.print'):
                 if ok:
                     self.assertEqual(list(engine.generate(request))[-1]['finish'],'stop')

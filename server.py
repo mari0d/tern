@@ -34,7 +34,30 @@ LOW_MEMORY = ('Tern stopped because Mac memory pressure is elevated, and unloade
               'apps, then try again. The next reply will take longer to start.')
 
 
-def check_idle():
+def pressure_level():
+    """macOS memory pressure: 1 normal, 2 elevated, 4 critical."""
+    return int(subprocess.check_output(['sysctl','-n','kern.memorystatus_vm_pressure_level']))
+
+
+class PressureGuard:
+    """Tolerate brief pressure. Stop when it lasts over 30 seconds, or at once if critical."""
+    LIMIT = 30
+
+    def __init__(self):
+        self.since = None
+
+    def elevated(self):
+        level, now = pressure_level(), time.monotonic()
+        if level==1:
+            self.since = None
+            return False
+        self.since = now if self.since is None else self.since
+        if level>=4 or now-self.since>self.LIMIT:
+            raise MemoryPressure('Mac memory pressure is elevated')
+        return True
+
+
+def check_ollama():
     conn = HTTPConnection('127.0.0.1',11434,timeout=2)
     try:
         conn.request('GET','/api/ps')
@@ -49,7 +72,12 @@ def check_idle():
         conn.close()
     if resident:
         raise RuntimeError('Ollama has a resident model. Wait for it to expire.')
-    if int(subprocess.check_output(['sysctl','-n','kern.memorystatus_vm_pressure_level']))!=1:
+
+
+def check_idle():
+    """The strict check for benchmarks and validation: no tolerance for pressure."""
+    check_ollama()
+    if pressure_level()!=1:
         raise MemoryPressure('Mac memory pressure is elevated')
 
 
@@ -90,6 +118,11 @@ class Engine:
         a very long prompt takes about a second. Kill the worker if it fails
         to finish in time or cannot be cancelled."""
         proc = self.proc
+        if self.status.get('phase')=='waiting':
+            # Nothing was sent to the worker yet.
+            events.close()
+            self.status = dict(phase='unloaded' if proc is None else 'idle')
+            return
         if proc is not None and self.status.get('phase')=='idle':
             return  # The worker already finished. Its next request drains nothing.
         if proc is None or self.cancel_fd is None:
@@ -108,8 +141,14 @@ class Engine:
         self.close()
 
     def generate(self, request):
-        check_idle()
         started = time.monotonic()
+        check_ollama()
+        guard = PressureGuard()
+        while guard.elevated():
+            # Loading or prefilling now would add to the pressure. Give it time to clear.
+            self.status = dict(phase='waiting')
+            yield dict(waiting=True)
+            time.sleep(1)
         size = len(request['tokens'])
         self.memory.start(size,loaded=self.proc is not None and self.proc.poll() is None)
         if self.proc is None or self.proc.poll() is not None:
@@ -140,12 +179,15 @@ class Engine:
             self.proc.stdin.flush()
         except OSError:
             raise RuntimeError('Worker terminated') from None
-        last_check = time.monotonic()
+        last_check = last_pressure = time.monotonic()
         for line in self.proc.stdout:
             now = time.monotonic()
             self.memory.poll()
+            if now-last_pressure>2:
+                guard.elevated()
+                last_pressure = now
             if now-last_check>10:
-                check_idle()
+                check_ollama()
                 last_check = now
             if 'finish' in (event:=json.loads(line)):
                 if (request.get('speculative') and event['finish']!='cancel'

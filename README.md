@@ -44,8 +44,8 @@ flowchart LR
 - **The worker** is a separate process started on the first request and unloaded after 90 seconds
   idle. It owns the GPU, the KV and recurrent caches, the sampler and the optional draft head.
 - **The weights** stay in Ollama's content-addressed store. Tern never copies or modifies them.
-  It also refuses to start a request while Ollama has a model loaded or macOS reports elevated
-  memory pressure, so the two never compete for memory.
+  It also refuses to start a request while Ollama has a model loaded, so the two never compete for
+  memory, and it stops when macOS memory pressure stays elevated.
 
 ## Why not just use Ollama?
 
@@ -154,7 +154,7 @@ Requests from browsers (any `Origin` header) are rejected.
 |---|---|
 | `POST /v1/chat/completions` | Chat completion, streaming or not, with function calling |
 | `GET /v1/models` | The single model, `qwen4-swift`, with its 262,144-token window |
-| `GET /health` | Phase (`unloaded`, `loading`, `prefill`, `decode`, `idle`), progress and the last request's metrics |
+| `GET /health` | Phase (`unloaded`, `waiting` for memory pressure to clear, `loading`, `prefill`, `decode`, `idle`), progress and the last request's metrics |
 | `POST /cache/clear` | Unload the worker and drop both prompt caches |
 
 Supported request fields: `messages` (system, developer, user, assistant, tool; text only), `tools`
@@ -215,9 +215,10 @@ and how each build was checked.
 - **Tool calls** are buffered and checked before they are returned: the function must be declared,
   parameter names must be known, required parameters present and declared primitive types right. If the model produces a malformed call, the request fails with an error, but the worker
   and its caches stay loaded.
-- **Low memory.** Tern checks memory pressure before each request and about every 10 seconds during
-  it. If macOS reports more than normal pressure, Tern stops the request, unloads the model and
-  returns an error saying so. It tries to warn you first, with a macOS notification, when a prompt
+- **Low memory.** Tern checks memory pressure before each request and every few seconds during it. If
+  macOS reports elevated pressure for more than 30 seconds without a break, or critical pressure at any
+  time, Tern stops the request, unloads the model and returns an error saying so. A request that
+  arrives under pressure waits up to 30 seconds for it to clear. It tries to warn you first, with a macOS notification, when a prompt
   looks too large for the memory left or when memory runs low during a reply. The thresholds were
   measured on a 48 GiB Mac. Turn notifications off with `serve --no-notify`. `bin/tern status` shows the
   warning under `memory_warning`, and the last failure under `error` until a request succeeds.
