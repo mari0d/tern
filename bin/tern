@@ -7,13 +7,14 @@ usage() {
 Tern: a local Swift/MLX server for one pinned Qwen4 checkpoint
 
   bin/tern serve  [--debug | --release] [--port PORT] [--idle SECONDS]
-                  [--shared-prefix | --no-shared-prefix] [--speculative]
+                  [--shared-prefix | --no-shared-prefix] [--speculative | --no-speculative]
   bin/tern status [--port PORT]   current phase, cache result and last request metrics
   bin/tern clear  [--port PORT]   unload the worker and clear both prompt caches
 
 The server listens on 127.0.0.1 (default port 11541) and speaks a subset of the
 OpenAI Chat Completions API. The bearer key is in .runtime/key-PORT.
-serve --speculative enables multi-token-prediction drafting (opt-in).
+Drafting with the model's multi-token-prediction head is on by default. Turn it off
+with serve --no-speculative.
 HELP
 }
 case "${1:-}" in

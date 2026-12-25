@@ -1,6 +1,6 @@
 # Drafting that matches ordinary decoding
 
-Qwen4 ships a multi-token-prediction (MTP) head. With `bin/tern serve --speculative`, the worker uses
+Qwen4 ships a multi-token-prediction (MTP) head. By default (see `--no-speculative`), the worker uses
 it to propose the next token, then runs the main model on two positions at once (the last
 accepted token and the proposal) to verify it. If the main model agrees, two tokens are committed
 for roughly the cost of one step.

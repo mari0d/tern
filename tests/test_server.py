@@ -225,9 +225,11 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(request['sharedTokens'],expected)
 
     def test_speculative_policy(self):
-        flags = ('--speculative',)
+        flags,off = (),('--no-speculative',)
         for mode,params,expected in [
-            ((),{},False),(flags,{},True),(flags,dict(tern_speculative=False),False),
+            (off,{},False),(flags,{},True),(('--speculative',),{},True),(flags,dict(tern_speculative=False),False),
+            # The Ollama-compatible sampler can't draft when sampling, so the default steps aside.
+            (flags,dict(tern_sampler='ollama'),False),(off,dict(tern_sampler='ollama'),False),
             (flags,dict(tern_sampler='ollama',temperature=0),True),
             (flags,dict(tern_sampler='ollama',top_k=1),True),
             (flags,dict(tern_sampler='ollama',tern_speculative=False),False),
@@ -235,7 +237,7 @@ class ServerTests(unittest.TestCase):
             h = self.handler(dict(REQUEST,**params),'hello',flags=mode)
             request = h.server.engine.generate.call_args.args[0]
             self.assertIs(request.get('speculative',False),expected)
-        for mode,params in [((),dict(tern_speculative=True)),(flags,dict(tern_sampler='ollama')),
+        for mode,params in [(off,dict(tern_speculative=True)),(flags,dict(tern_sampler='ollama',tern_speculative=True)),
                             (flags,dict(tern_speculative=1)),(flags,dict(tern_speculative=None))]:
             h = self.handler(dict(REQUEST,**params),'hello',flags=mode)
             h.send_response.assert_called_once_with(400)
@@ -278,6 +280,9 @@ class ServerTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parse_args(['--debug','--speculative'])
             self.assertIn('corrected release worker',err.getvalue())
+            for mode,expected in [([],True),(['--release'],True),(['--debug'],False),
+                                  (['--no-speculative'],False),(['--debug','--no-speculative'],False)]:
+                self.assertIs(parse_args(mode).speculative,expected)
         request = dict(tokens=[1],speculative=True)
         ready = json.dumps(dict(ready=True,supports_speculative=True)).encode()+b'\n'
         done = dict(finish='stop',saved=0,count=1)

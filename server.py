@@ -250,9 +250,12 @@ class Handler(BaseHTTPRequestHandler):
                 request,schemas = prepare(data,self.server.tok,shared_prefix=self.server.shared_prefix)
                 draft = data.get('tern_speculative',self.server.speculative)
                 require(type(draft) is bool,'invalid speculation flag')
+                if request['sampler']=='ollama' and 'tern_speculative' not in data:
+                    # This sampler drafts only when greedy. The default must not break its requests.
+                    draft = draft and (request['temperature']==0 or request['topK']==1)
                 if draft:
                     if not self.server.speculative:
-                        return self.reply(400,dict(error=dict(message='Start Tern with --speculative first')))
+                        return self.reply(400,dict(error=dict(message='Drafting is off. Start Tern without --no-speculative')))
                     if request['sampler']=='ollama' and request['temperature']>0 and request['topK']>1:
                         return self.reply(400,dict(error=dict(message=
                             'Use the native sampler for speculation or set tern_speculative to false')))
@@ -343,8 +346,8 @@ class LocalServer(ThreadingHTTPServer):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port',type=int,default=11541)
-    parser.add_argument('--speculative',action='store_true',
-                        help='enable experimental MLX Qwen4 drafting (default: off)')
+    parser.add_argument('--speculative',action=argparse.BooleanOptionalAction,default=None,
+                        help='draft with the Qwen4 MTP head (default: on, off for --debug)')
     parser.add_argument('--shared-prefix',action=argparse.BooleanOptionalAction,default=True,
                         help='reuse matching system and tool prefixes across cached sessions (default: on)')
     parser.add_argument('--idle',type=int,default=90)
@@ -355,6 +358,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.speculative and not args.release:
         parser.error('--speculative needs the corrected release worker, not --debug')
+    if args.speculative is None:
+        args.speculative = args.release
     if not os.access(RUNTIME/('worker-release' if args.release else 'worker'),os.X_OK):
         build = './build.sh' + ('' if args.release else ' --debug')
         parser.error('Build the selected worker first with '+build)

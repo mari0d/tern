@@ -69,7 +69,7 @@ I built Tern because I wanted properties for one model that a general-purpose ru
   most 20% of the input cached, against 1.6 s with at least 95% cached. Tern makes reuse explicit.
   A client names a cache session. Each response reports whether it hit the session's private
   checkpoint, a shared system-and-tools prefix, or nothing, and how many tokens it reused.
-- **Drafting checked against ordinary decoding.** Tern's opt-in multi-token-prediction drafting
+- **Drafting checked against ordinary decoding.** Tern's multi-token-prediction drafting
   produces exactly the same scores and tokens as ordinary greedy decoding on every case I have
   traced, up to the full 262K window. Getting there meant fixing kernel choices that summed in a
   different order for two rows than for one ([details](docs/drafting.md)).
@@ -117,8 +117,8 @@ directory.
 ## Run
 
 ```sh
-bin/tern serve                  # 127.0.0.1:11541, ordinary decoding
-bin/tern serve --speculative    # also allow drafting
+bin/tern serve                  # 127.0.0.1:11541, with drafting
+bin/tern serve --no-speculative # ordinary decoding, slower but uses less memory
 bin/tern status                 # phase, cache result and metrics of the last request
 bin/tern clear                  # unload the worker and drop both prompt caches
 ```
@@ -170,7 +170,7 @@ Tern-specific fields:
 |---|---|
 | `tern_cache` | A 32-character lowercase hex session ID. Enables the private and shared prompt caches for this request. Omit it to run without caching. |
 | `tern_shared_prefix` | `true`/`false` overrides the server default for sharing system instructions and tool definitions across sessions. |
-| `tern_speculative` | `true`/`false` overrides the listener default for drafting. Requires `serve --speculative`. |
+| `tern_speculative` | `true`/`false` overrides the listener default for drafting. `true` is rejected under `serve --no-speculative`. |
 | `tern_sampler` | `native` (default) or `ollama`, Ollama's seeded sampling algorithm. |
 | `tern_verify` | Records a SHA-256 of the full first-token score vector in the request metrics. |
 
@@ -191,11 +191,13 @@ Sharing is on by default. Turn it off with `serve --no-shared-prefix` unless eve
 trusted with the others' system prompts and tool definitions. `bin/tern status` shows
 `last.cache_result` (`hit`, `shared`, `miss`, `short` or `off`) and the token counts behind it.
 
-## Drafting (opt-in)
+## Drafting
 
-`serve --speculative` enables drafting with the checkpoint's own multi-token-prediction head. The
-worker proposes one token per step and verifies it alongside the previous one. Only the release
-worker can draft; the debug worker is refused because it lacks the corrected kernels.
+Tern drafts by default, with the checkpoint's own multi-token-prediction head. Turn it off for the
+listener with `serve --no-speculative`, or for one request with `"tern_speculative": false`. The worker
+proposes one token per step and verifies it alongside the previous one. Only the release
+worker can draft, because the debug worker lacks the corrected kernels. Requests that sample with
+`"tern_sampler": "ollama"` use ordinary decoding.
 
 On cache hits with 384 generated tokens, drafting cut decode time per token by 30–33% between
 8K and 131K input tokens. In greedy mode its scores matched ordinary decoding exactly at every
