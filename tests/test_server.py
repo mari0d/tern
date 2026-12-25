@@ -260,6 +260,26 @@ class ServerTests(unittest.TestCase):
         h.do_POST()
         h.server.engine.close.assert_called_once()
 
+    def test_memory_pressure_is_explained(self):
+        from server import MemoryPressure
+        def interrupted():
+            yield from list(self.events('partial'))[:-1]
+            raise MemoryPressure('Mac memory pressure is elevated')
+        for stream in (False,True):
+            h = self.handler(REQUEST,'hello')
+            h.server.engine.reset_mock()
+            h.server.engine.generate.return_value = interrupted()
+            body = json.dumps(dict(REQUEST,stream=stream)).encode()
+            h.headers['Content-Length'] = str(len(body))
+            h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+            with patch('builtins.print') as log:
+                h.do_POST()
+            h.server.engine.close.assert_called_once()
+            self.assertIn(b'Close some large apps',h.wfile.getvalue())
+            self.assertIn('memory pressure',h.server.engine.error['message'])
+            self.assertTrue(h.server.engine.error['time'])
+            self.assertIn('MemoryPressure',log.call_args.args)
+
     def test_ollama_check_failures_are_reported(self):
         from server import check_idle
         for failure,message in [(TimeoutError(),'did not answer'),(ConnectionResetError(),'did not answer')]:

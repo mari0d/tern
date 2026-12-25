@@ -215,7 +215,10 @@ and how each build was checked.
 - **Tool calls** are buffered and checked before they are returned: the function must be declared,
   parameter names must be known, required parameters present and declared primitive types right. If the model produces a malformed call, the request fails with an error, but the worker
   and its caches stay loaded.
-- **Logs** contain counts and timings only. The server never stores prompts or responses.
+- **Low memory.** Tern checks memory pressure before each request and about every 10 seconds during
+  it. If macOS reports more than normal pressure, Tern stops the request, unloads the model and
+  returns an error saying so. `bin/tern status` shows the last failure under `error` until a request succeeds.
+- **Logs** contain counts, timings and Tern's own error messages only. The server never stores prompts or responses.
 - **Long prompts are slow to start.** A cold 131K-token prompt took about 4 minutes to prefill, and a
   full 256K window about 9 minutes. The prompt caches exist to avoid repeating that work.
 - No vision input, constrained JSON output, custom stop sequences or log probabilities.

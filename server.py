@@ -25,6 +25,14 @@ RUNTIME = HERE/'.runtime'
 PROBE = HERE/'probe'
 
 
+class MemoryPressure(RuntimeError):
+    """macOS reports memory pressure above normal."""
+
+
+LOW_MEMORY = ('Tern stopped because Mac memory pressure is elevated, and unloaded the model. Close some large '
+              'apps, then try again. The next reply will take longer to start.')
+
+
 def check_idle():
     conn = HTTPConnection('127.0.0.1',11434,timeout=2)
     try:
@@ -41,7 +49,7 @@ def check_idle():
     if resident:
         raise RuntimeError('Ollama has a resident model. Wait for it to expire.')
     if int(subprocess.check_output(['sysctl','-n','kern.memorystatus_vm_pressure_level']))!=1:
-        raise RuntimeError('Mac memory pressure is elevated')
+        raise MemoryPressure('Mac memory pressure is elevated')
 
 
 class Engine:
@@ -51,6 +59,7 @@ class Engine:
         self.speculative_supported = False
         self.proc = None
         self.cancel_fd = None
+        self.error = None
         self.lock = threading.Lock()
         self.status = dict(phase='unloaded')
         self.last = None
@@ -140,6 +149,7 @@ class Engine:
                     # A release binary from before the kernel correction.
                     raise RuntimeError('Rebuild the Tern release worker for corrected speculative decoding')
                 self.last = dict(event,input=size,seconds=round(now-started,3))
+                self.error = None
                 print(json.dumps(self.last),flush=True)
                 self.status = dict(phase='idle',saved=event['saved'])
                 self.idle_since = now
@@ -224,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             engine = self.server.engine
             return self.reply(200,dict(model=MODEL,mode='opt-in',worker=engine.worker.name,
                                        shared_prefix=self.server.shared_prefix,speculative=self.server.speculative,
-                                       status=engine.status,last=engine.last))
+                                       status=engine.status,error=engine.error,last=engine.last))
         self.reply(404,{})
 
     def do_POST(self):
@@ -240,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path=='/cache/clear':
                 engine.close()
-                engine.last = None
+                engine.last = engine.error = None
                 return self.reply(200,dict(cleared=True))
             try:
                 self.connection.settimeout(30)
@@ -270,8 +280,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             if not isinstance(exc,ToolCallError):
                 engine.close()
-            print('request failed:',type(exc).__name__,flush=True)
-            message = str(exc) if isinstance(exc,RuntimeError) else 'generation or tool parsing failed'
+            message = (LOW_MEMORY if isinstance(exc,MemoryPressure) else
+                       str(exc) if isinstance(exc,RuntimeError) else 'generation or tool parsing failed')
+            # Kept until a request succeeds, so status can explain an unloaded worker.
+            engine.error = dict(message=message,time=time.strftime('%Y-%m-%d %H:%M:%S'))
+            print(engine.error['time'],'request failed:',type(exc).__name__,message,flush=True)
             if self.streaming:
                 self.sse(dict(error=dict(message=message)))
             else:
