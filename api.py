@@ -13,7 +13,7 @@ class NotRunning(RuntimeError):
 
 
 def key(port):
-    """The bearer key the server writes for this port. It changes on every start."""
+    """The bearer key the server writes for this port. It stays the same across restarts."""
     try:
         return (RUNTIME/f'key-{port}').read_text()
     except FileNotFoundError:
@@ -29,7 +29,7 @@ def call(port, body=None, *, clear=False, timeout=1200):
             c.request('POST' if body or clear else 'GET', path, json.dumps(body) if body else None,
                       {'Authorization': 'Bearer '+key(port), 'Content-Type': 'application/json'})
         except ConnectionRefusedError:
-            # A server that was killed leaves its key file behind.
+            # The key file outlives the server.
             raise NotRunning(port) from None
         r = c.getresponse()
         if r.status != 200:

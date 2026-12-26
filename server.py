@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import select
 import signal
@@ -90,6 +91,8 @@ class Engine:
         self.cancel_fd = None
         self.error = None
         self.memory = Watch()
+        self.idle_guard = PressureGuard()
+        self.idle_polled = 0
         self.lock = threading.Lock()
         self.status = dict(phase='unloaded')
         self.last = None
@@ -110,6 +113,20 @@ class Engine:
             os.close(self.cancel_fd)
             self.cancel_fd = None
         self.status = dict(phase='unloaded')
+
+    def crowded(self):
+        """While idle, whether lasting memory pressure means the model should go early."""
+        now = time.monotonic()
+        if now-self.idle_polled>5:
+            # A request may have run since the last look. Only count unbroken idle readings.
+            if now-self.idle_polled>10:
+                self.idle_guard.since = None
+            self.idle_polled = now
+            try:
+                self.idle_guard.elevated()
+            except MemoryPressure:
+                return True
+        return False
 
     def cancel(self, events, timeout=120):
         """Stop the active generation and keep the worker and its caches.
@@ -395,9 +412,9 @@ class Handler(BaseHTTPRequestHandler):
 class LocalServer(ThreadingHTTPServer):
     def service_actions(self):
         e = self.engine
-        if e.proc and time.monotonic()-e.idle_since>self.idle and e.lock.acquire(False):
+        if e.proc and e.lock.acquire(False):
             try:
-                if time.monotonic()-e.idle_since>self.idle:
+                if time.monotonic()-e.idle_since>self.idle or e.crowded():
                     e.close()
             finally:
                 e.lock.release()
@@ -410,7 +427,8 @@ def parse_args(argv=None):
                         help='draft with the Qwen4 MTP head (default: on, off for --debug)')
     parser.add_argument('--shared-prefix',action=argparse.BooleanOptionalAction,default=True,
                         help='reuse matching system and tool prefixes across cached sessions (default: on)')
-    parser.add_argument('--idle',type=int,default=90)
+    parser.add_argument('--idle',type=int,default=3600,
+                        help='seconds without a request before the model and its caches unload (default: 3600)')
     parser.add_argument('--notify',action=argparse.BooleanOptionalAction,default=True,
                         help='show a macOS notification when memory runs low (default: on)')
     mode = parser.add_mutually_exclusive_group()
@@ -426,6 +444,19 @@ def parse_args(argv=None):
         build = './build.sh' + ('' if args.release else ' --debug')
         parser.error('Build the selected worker first with '+build)
     return args
+
+
+def bearer(path):
+    """Keep one key per port, so open clients survive a restart. Delete the file to replace it."""
+    try:
+        key = path.read_text()
+        if re.fullmatch('[0-9a-f]{64}',key):
+            return key
+    except FileNotFoundError:
+        pass
+    key = secrets.token_hex(32)
+    path.write_text(key)
+    return key
 
 
 def main():
@@ -445,10 +476,7 @@ def main():
         s.idle = args.idle
         s.shared_prefix = args.shared_prefix
         s.speculative = args.speculative
-        key = secrets.token_hex(32)
-        s.auth = ('Bearer '+key).encode()
-        path = RUNTIME/f'key-{s.server_port}'
-        path.write_text(key)
+        s.auth = ('Bearer '+bearer(RUNTIME/f'key-{s.server_port}')).encode()
         signal.signal(signal.SIGTERM,signal.default_int_handler)
         signal.signal(signal.SIGHUP,signal.default_int_handler)
         try:
@@ -457,7 +485,6 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            path.unlink(missing_ok=True)
             s.engine.close()
 
 

@@ -41,8 +41,8 @@ flowchart LR
   the results back.
 - **`server.py`** validates each request, renders the Qwen4 chat template, tokenizes it, parses
   tool calls out of the output, and streams server-sent events. It runs one generation at a time.
-- **The worker** is a separate process started on the first request and unloaded after 90 seconds
-  idle. It owns the GPU, the KV and recurrent caches, the sampler and the optional draft head.
+- **The worker** is a separate process started on the first request and unloaded after an hour
+  idle, or sooner if memory pressure lasts. It owns the GPU, the KV and recurrent caches, the sampler and the optional draft head.
 - **The weights** stay in Ollama's content-addressed store. Tern never copies or modifies them.
   It also refuses to start a request while Ollama has a model loaded, so the two never compete for
   memory, and it stops when macOS memory pressure stays elevated.
@@ -123,7 +123,8 @@ bin/tern status                 # phase, cache result and metrics of the last re
 bin/tern clear                  # unload the worker and drop both prompt caches
 ```
 
-Each start writes a new bearer key to `.runtime/key-<port>`. Use it with any OpenAI-compatible client:
+The bearer key is in `.runtime/key-<port>` and stays the same across restarts. Delete the file while
+Tern is stopped to replace it. Use it with any OpenAI-compatible client:
 
 ```python
 from pathlib import Path

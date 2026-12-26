@@ -147,6 +147,7 @@ class ServerTests(unittest.TestCase):
 
     def test_idle_unload(self):
         engine = Mock(lock=threading.Lock(),idle_since=time.monotonic())
+        engine.crowded.return_value = False
         server = Mock(engine=engine,idle=90)
         LocalServer.service_actions(server)
         engine.close.assert_not_called()
@@ -157,6 +158,35 @@ class ServerTests(unittest.TestCase):
         LocalServer.service_actions(server)
         engine.close.assert_called_once()
         self.assertFalse(engine.lock.locked())
+
+    def test_idle_worker_yields_to_memory_pressure(self):
+        engine = Mock(lock=threading.Lock(),idle_since=time.monotonic())
+        engine.crowded.return_value = True
+        LocalServer.service_actions(Mock(engine=engine,idle=3600))
+        engine.close.assert_called_once()
+        def crowded(levels, step=6):
+            engine = Engine('view')
+            out = False
+            for i,level in enumerate(levels):
+                with patch('server.pressure_level',return_value=level), \
+                        patch('server.time.monotonic',return_value=1000+step*i):
+                    out = engine.crowded() or out
+            return out
+        self.assertTrue(crowded([1]+[2]*8))
+        self.assertFalse(crowded([1,2,2,1]*6))
+        self.assertFalse(crowded([2]*8,step=20))  # Requests ran in between.
+        self.assertTrue(crowded([1,4]))
+
+    def test_key_survives_restart(self):
+        from tempfile import TemporaryDirectory
+        from server import bearer
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'key-1'
+            first = bearer(path)
+            self.assertRegex(first,'^[0-9a-f]{64}$')
+            self.assertEqual(bearer(path),first)
+            path.write_text('damaged')
+            self.assertNotEqual(bearer(path),'damaged')
 
     def test_round_trip(self):
         calls = parse_calls(CALL+'\n'+CALL,SCHEMAS)
