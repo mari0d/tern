@@ -159,7 +159,7 @@ Requests from browsers (any `Origin` header) are rejected.
 | `POST /cache/clear` | Unload the worker, drop both prompt caches and delete any saved on disk |
 
 Supported request fields: `messages` (system, developer, user, assistant, tool; text only), `tools`
-with `tool_choice` `auto` or `none`, `stream` and `stream_options.include_usage`, `max_tokens` or
+with `tool_choice` `auto`, `none`, `required` or one named function, `stream` and `stream_options.include_usage`, `max_tokens` or
 `max_completion_tokens` (at most 16,384, and prompt plus output within 262,144), `temperature`
 (0–2, default 0.3), `top_k` (1–256, default 20), `top_p` (must be 1), `seed`, and
 `reasoning_effort` (`none`/`off`, `low`, `medium`/`high`, `max`/`xhigh`; default `high`).
@@ -220,7 +220,13 @@ and how each build was checked.
 
 ## Behavior and limits
 
-- **Localhost only**, one active generation at a time. A second concurrent request gets HTTP 429.
+- **Localhost only**, one active generation at a time. Up to eight more requests wait their turn, for at
+  most 15 minutes. Any beyond that get HTTP 429.
+- **Forced tool calls** (`tool_choice` `required` or a named function). Tern writes the opening of the call
+  itself, turns thinking off, and ignores text after the call. The arguments are not constrained while
+  they are generated, only checked afterwards, so a bad call is still an error. Forced calls of up to
+  16,384 tokens use a small cache of their own and leave the main conversation in memory. Coding agents use
+  these for quick permission checks.
 - **Cancellation.** If a client disconnects or stops reading, the release worker stops at the next
   prefill chunk or decode step and stays loaded with its caches (`last.finish` is `cancel`).
 - **Tool calls** are buffered and checked before they are returned: the function must be declared,
@@ -256,6 +262,7 @@ idle and normal memory pressure, and they write to new output directories under 
 .runtime/venv/bin/python -B checks/http_check.py      # end-to-end API on port 11542
 .runtime/venv/bin/python -B checks/cancel_check.py    # disconnects keep the worker loaded
 .runtime/venv/bin/python -B checks/disk_check.py .runtime/checks/disk                 # a conversation resumed from disk matches one kept in memory
+.runtime/venv/bin/python -B checks/side_check.py .runtime/checks/side                 # forced tool calls leave the main cache alone
 .runtime/venv/bin/python -B checks/decode_scaling.py .runtime/checks/speed            # drafting speed by prompt length
 .runtime/venv/bin/python -B checks/window_check.py .runtime/checks/window --speed     # drafting to the full 262K window (~1 hour)
 .runtime/venv/bin/python -B checks/pair_kernel_check.py .runtime/checks/pair-kernel   # two-row MXFP8 kernel, bit for bit

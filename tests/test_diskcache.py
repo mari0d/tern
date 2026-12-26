@@ -142,7 +142,7 @@ class Decisions(unittest.TestCase):
 
     def start(self):
         self.engine.proc = self.worker = Worker()
-        self.engine.disk_supported = True
+        self.engine.disk_supported = self.engine.side_supported = True
 
     def ask(self, session, tokens):
         list(self.engine.generate(dict(tokens=tokens,cacheSession=session)))
@@ -200,6 +200,26 @@ class Decisions(unittest.TestCase):
             write(self.engine.disk,'other',A)
             self.assertIn('load',self.ask('s',[*b,1]))
 
+    def test_side_requests_leave_the_conversation_alone(self):
+        self.ask('s',A)
+        for _ in range(2):
+            list(self.engine.generate(dict(tokens=list(range(500,4000)),cacheSession='s',side=True)))
+            self.assertNotIn('load',self.worker.requests[-1])
+        self.assertEqual(self.saves(),0)
+        self.assertEqual(self.engine.held,('s',A[:2560]))
+        self.assertNotIn('load',self.ask('s',[*A,1]))
+        self.engine.close()
+        self.assertIsNotNone(self.engine.disk.find('s',[*A,1],True))
+        self.assertEqual(self.engine.disk.summary()['conversations'],1)
+
+    def test_pressure_during_a_side_request_keeps_the_conversation(self):
+        self.ask('s',A)
+        self.engine.cancel_fd = os.open(os.devnull,os.O_WRONLY)
+        self.engine.active = ('s',[1]*3000,True)
+        self.worker.replies = [dict(token=1),dict(finish='cancel',saved=512,count=3)]
+        self.engine.stop_and_save()
+        self.assertEqual(self.engine.disk.find('s',[*A,1],True)[1],2560)
+
     def test_small_or_disabled(self):
         self.ask('a',A[:1500])
         self.engine.close()
@@ -212,7 +232,7 @@ class Decisions(unittest.TestCase):
 
     def test_lasting_pressure_stops_then_saves(self):
         self.engine.cancel_fd = os.open(os.devnull,os.O_WRONLY)
-        self.engine.active = ('a',A)
+        self.engine.active = ('a',A,False)
         self.worker.saved = 2560
         self.worker.replies = [dict(token=1),dict(finish='cancel',saved=2560,count=3)]
         self.engine.stop_and_save()

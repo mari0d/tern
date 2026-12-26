@@ -29,6 +29,12 @@ RUNTIME = HERE/'.runtime'
 PROBE = HERE/'probe'
 
 
+CALL_END = 248059  # </tool_call>
+SIDE_TOKENS = 16384
+QUEUE = 8  # Requests that may wait for the active one.
+QUEUE_SECONDS = 900
+
+
 class MemoryPressure(RuntimeError):
     """macOS reports memory pressure above normal."""
 
@@ -92,7 +98,8 @@ class Engine:
         self.disk = None
         self.disk_supported = False
         self.held = None  # Session and tokens of the worker's private checkpoint.
-        self.active = None  # The same for a request in progress.
+        self.active = None  # The same for a request in progress, and whether it is a side request.
+        self.side_supported = False
         self.critical = False
         self.proc = None
         self.cancel_fd = None
@@ -191,8 +198,9 @@ class Engine:
 
     def keep(self, event):
         """Record which checkpoint the worker holds once a request has ended."""
-        session, tokens = self.active
-        self.held = (session,tokens[:event['saved']]) if session and event.get('saved') else None
+        session, tokens, side = self.active
+        if not side:
+            self.held = (session,tokens[:event['saved']]) if session and event.get('saved') else None
         self.active = None
 
     def cancel(self, events, timeout=120):
@@ -249,6 +257,7 @@ class Engine:
             if not ready['ready']:
                 raise RuntimeError('Worker unavailable')
             self.disk_supported = ready.get('supports_disk',False)
+            self.side_supported = ready.get('supports_side',False)
             if not ready.get('supports_cancel'):
                 # The debug worker cannot stop early. Cancelling it means a reload.
                 os.close(self.cancel_fd)
@@ -259,7 +268,8 @@ class Engine:
         if request.get('speculative') and not self.speculative_supported:
             raise RuntimeError('Speculative decoding needs the corrected release worker')
         session, tokens = request.get('cacheSession'), request['tokens']
-        if self.disk and self.disk_supported:
+        side = request.get('side',False) and self.side_supported
+        if self.disk and self.disk_supported and not side:
             held = self.held and self.held[0]==session and tokens[:len(self.held[1])]==self.held[1]
             if not held:
                 drafting = request.get('speculative',False)
@@ -270,7 +280,9 @@ class Engine:
                 found = session and self.disk.find(session,tokens,drafting)
                 if found:
                     request = dict(request,load=str(found[0]),loadTokens=found[1])
-        self.held, self.active = None, (session,tokens)
+        self.active = (session,tokens,side)
+        if not side:
+            self.held = None
         self.status = dict(phase='prefill',input=size,processed=0,cached=0)
         try:
             self.proc.stdin.write(json.dumps(request).encode()+b'\n')
@@ -319,9 +331,9 @@ class ToolCallError(RuntimeError):
     """The model finished normally but its tool call could not be parsed."""
 
 
-def completion(events, tok, schemas, emit):
+def completion(events, tok, schemas, emit, opening=()):
     decoder = DecodeStream(skip_special_tokens=False)
-    content, tool = [], []
+    content, tool = [], list(opening)
     for event in events:
         if 'finish' in event:
             calls = []
@@ -340,7 +352,9 @@ def completion(events, tok, schemas, emit):
             emit(None)
             continue
         token = event['token']
-        if tool or (token==248058 and schemas):
+        if opening and tool[-1]==CALL_END:
+            emit(None)  # A forced call is complete. Ignore any comment after it.
+        elif tool or (token==248058 and schemas):
             tool.append(token)
             emit(None)
         else:
@@ -391,10 +405,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ('/v1/chat/completions','/cache/clear'):
             return self.reply(404,{})
         engine = self.server.engine
-        if not engine.lock.acquire(False):
-            return self.reply(429,dict(error=dict(message='one request already active')))
         self.streaming = False
         self.events = None
+        if not engine.lock.acquire(False) and not self.wait_turn():
+            return
         try:
             if self.path=='/cache/clear':
                 engine.close(keep=False)
@@ -447,6 +461,31 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             engine.lock.release()
 
+    def wait_turn(self):
+        """Wait for the active request, so an agent's side requests and subagents are not refused."""
+        server, busy = self.server, dict(error=dict(message='another request is active'))
+        if self.path!='/v1/chat/completions':
+            self.reply(429,busy)
+            return False
+        with server.waiting_lock:
+            full = server.waiting>=QUEUE
+            server.waiting += not full
+        if full:
+            self.reply(429,busy)
+            return False
+        deadline = time.monotonic()+QUEUE_SECONDS
+        try:
+            while not self.client_gone():
+                if server.engine.lock.acquire(timeout=0.5):
+                    return True
+                if time.monotonic()>deadline:
+                    self.reply(429,dict(error=dict(message='waited too long for the active request')))
+                    return False
+            return False
+        finally:
+            with server.waiting_lock:
+                server.waiting -= 1
+
     def client_gone(self):
         """True once the peer has closed. Non-streaming replies write nothing
         until the end, so poll the socket instead of waiting for a write error."""
@@ -484,8 +523,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.streaming = True
             chunk(dict(role='assistant'))
+        opening = request.pop('opening',())
+        # Short forced calls, such as an agent's permission checks, get their own small cache.
+        if opening and len(request['tokens'])<=SIDE_TOKENS:
+            request['side'] = True
         events = self.events = self.server.engine.generate(request)
-        msg,finish,last = completion(events,self.server.tok,schemas,emit)
+        msg,finish,last = completion(events,self.server.tok,schemas,emit,opening)
         n = len(request['tokens'])
         usage = dict(prompt_tokens=n,completion_tokens=last['count'],total_tokens=n+last['count'],
                      prompt_tokens_details=dict(cached_tokens=last.get('cached',0)),
@@ -501,6 +544,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class LocalServer(ThreadingHTTPServer):
+    waiting = 0  # Requests waiting for the active one.
+    waiting_lock = threading.Lock()
     pruned = float('-inf')  # When old conversation caches were last removed.
 
     def service_actions(self):

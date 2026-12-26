@@ -1,5 +1,6 @@
 """Qwen4 text and function-call wire format. Tools run only in the client."""
 import json
+import math
 import re
 import secrets
 
@@ -254,7 +255,8 @@ def parse_calls(text, schemas):
             require(key in props or spec.get('additionalProperties') is not False, 'unknown parameter')
             kind = props.get(key,{}).get('type')
             if kind in ('boolean','integer','number','array','object','null'):
-                value = json.loads(value)
+                # The model often writes Python's True and False.
+                value = json.loads(value.lower() if kind=='boolean' else value)
                 types = dict(boolean=(bool,),integer=(int,),number=(int,float),
                              array=(list,),object=(dict,),null=(type(None),))
                 require(type(value) in types[kind], 'wrong parameter type')
@@ -268,6 +270,25 @@ def parse_calls(text, schemas):
     return calls
 
 
+def forced_opening(choice, tools):
+    """The start of the tool call that `required`, or a choice of one function, asks for.
+
+    Tern writes it at the end of the prompt, so the model can only complete a call. Thinking is off
+    for these requests, because it would have to come first. The finished call is checked as usual."""
+    if choice in ('auto','none',None):
+        return None
+    names = [t['function']['name'] for t in tools]
+    if choice!='required':
+        require(isinstance(choice,dict) and choice.get('type')=='function'
+                and isinstance(choice.get('function'),dict), 'unsupported tool_choice')
+        name = choice['function'].get('name')
+        require(name in names, 'tool_choice names an unknown function')
+        names = [name]
+    require(names, 'tool_choice needs tools')
+    opening = Parts().add('<tool_call>\n<function=')
+    return opening.add(names[0],True).add('>\n') if len(names)==1 else opening
+
+
 def prepare(data, tokenizer, *, shared_prefix=False):
     require(data.get('model')==MODEL, 'unknown model')
     require(type(data.get('stream',False)) is bool and data.get('n',1)==1, 'single completion only')
@@ -276,12 +297,17 @@ def prepare(data, tokenizer, *, shared_prefix=False):
             'unsupported generation option')
     require(data.get('top_p',1)==1, 'only top_p=1 supported')
     choice = data.get('tool_choice','auto')
-    require(choice in ('auto','none',None), 'unsupported tool_choice')
     tools = data.get('tools') or [] if choice!='none' else []
     effort = data.get('reasoning_effort','high')
     effort = {'none':'off','medium':'high','max':'xhigh'}.get(effort,effort)
+    opening = forced_opening(choice,tools)
+    if opening:
+        effort = 'off'
     parts, schemas, system_end = _render_parts(data['messages'],effort,tools)
     ids, ends = encode(parts, tokenizer)
+    forced = encode(opening, tokenizer)[0] if opening else []
+    ids += forced
+    ends += [math.inf]*len(forced)
     limit = data.get('max_completion_tokens',data.get('max_tokens',min(16384,WINDOW-len(ids))))
     require(type(limit) is int and 0<limit<=16384 and len(ids)+limit<=WINDOW,
             'prompt plus output exceeds context or output cap')
@@ -308,4 +334,5 @@ def prepare(data, tokenizer, *, shared_prefix=False):
     verify = data.get('tern_verify',False)
     require(type(verify) is bool, 'invalid verification flag')
     return dict(tokens=ids,limit=limit,sampler=sampler,topK=k,temperature=temp,seed=seed,thinking=effort!='off',
-                cacheSession=session,sharedTokens=shared_tokens,verify=verify), schemas
+                cacheSession=session,sharedTokens=shared_tokens,verify=verify,
+                **(dict(opening=forced) if forced else {})), schemas

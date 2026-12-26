@@ -65,6 +65,7 @@ private struct Request: Decodable {
     let load: String?
     let loadTokens: Int?
     let verify: Bool?
+    let side: Bool?
 }
 
 // One live timeline. Store the recurrent state at a chunk boundary and trim
@@ -404,11 +405,17 @@ func serve(_ model: Qwen4ExpModel) throws {
     var prefix: Prefix?
     var shared: SharedPrefix?
     var drafter: Qwen4ExpMTPDraftModel?
+    // A second, small pair of caches. Forced tool calls use it, so they leave the main conversation alone.
+    var sidePrefix: Prefix?
+    var sideShared: SharedPrefix?
     while let line = readLine() {
         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
         if request.speculative == true && drafter == nil { drafter = try loadDrafter(model) }
+        let side = request.side == true
+        if side { swap(&prefix, &sidePrefix); swap(&shared, &sideShared) }
         try generate(request, model: model, drafter: request.speculative == true ? drafter : nil,
                      prefix: &prefix, shared: &shared)
+        if side { swap(&prefix, &sidePrefix); swap(&shared, &sideShared) }
         Memory.clearCache()
     }
 }

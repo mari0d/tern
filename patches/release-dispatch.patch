@@ -352,15 +352,18 @@
              metrics["count"] = step
              metrics["decode_seconds"] = -decodeStart.timeIntervalSinceNow
              metrics["reasoning"] = hidden
-@@ -336,11 +380,22 @@
+@@ -336,16 +380,27 @@
  func serve(_ model: Qwen4ExpModel) throws {
      eval(model)
      Memory.clearCache()
 -    try event(["ready": true, "supports_speculative": true])
-+    try event(["ready": true, "supports_speculative": true, "supports_disk": true, "supports_cancel": cancelFD != nil])
++    try event(["ready": true, "supports_speculative": true, "supports_disk": true, "supports_side": true, "supports_cancel": cancelFD != nil])
      var prefix: Prefix?
      var shared: SharedPrefix?
      var drafter: Qwen4ExpMTPDraftModel?
+     // A second, small pair of caches. Forced tool calls use it, so they leave the main conversation alone.
+     var sidePrefix: Prefix?
+     var sideShared: SharedPrefix?
      while let line = readLine() {
 +        drainCancel()
 +        if let path = (try? JSONDecoder().decode(Command.self, from: Data(line.utf8)))?.save {
@@ -375,4 +378,6 @@
 +        }
          let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
          if request.speculative == true && drafter == nil { drafter = try loadDrafter(model) }
+         let side = request.side == true
+         if side { swap(&prefix, &sidePrefix); swap(&shared, &sideShared) }
          try generate(request, model: model, drafter: request.speculative == true ? drafter : nil,

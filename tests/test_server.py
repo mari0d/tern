@@ -465,13 +465,82 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(h.client_gone())
 
     def test_rejection_names_the_reason_only(self):
-        for bad,reason in [(dict(tool_choice='required'),'unsupported tool_choice'),(dict(messages=[dict(role='user')]*1,stop='private words'),'unsupported generation option')]:
+        for bad,reason in [(dict(tool_choice='required'),'tool_choice needs tools'),(dict(tool_choice='always'),'unsupported tool_choice'),(dict(messages=[dict(role='user')]*1,stop='private words'),'unsupported generation option')]:
             with patch('builtins.print') as log:
                 h = self.handler(dict(REQUEST,**bad),'hello')
             h.send_response.assert_called_once_with(400)
             self.assertIn(reason,json.loads(h.wfile.getvalue())['error']['message'])
             self.assertIn(reason,log.call_args.args)
             self.assertNotIn('private',str(log.call_args)+h.wfile.getvalue().decode())
+
+    VERDICT = dict(type='function',function=dict(name='respond_in_schema',description='Respond',parameters=dict(
+        type='object',required=['shouldBlock'],additionalProperties=False,
+        properties=dict(shouldBlock=dict(type='boolean')))))
+    OTHER = dict(type='function',function=dict(name='other',parameters=dict(type='object',properties={})))
+
+    def test_required_tool_call(self):
+        rest = '<parameter=shouldBlock>\nFalse\n</parameter>\n</function>\n</tool_call> \nThe command is safe.'
+        named = dict(type='function',function=dict(name='respond_in_schema'))
+        for choice,tools,text in [('required',[self.VERDICT],rest),(named,[self.OTHER,self.VERDICT],rest),
+                                  ('required',[self.OTHER,self.VERDICT],'respond_in_schema>\n'+rest)]:
+            h = self.handler(dict(REQUEST,reasoning_effort='high',tools=tools,tool_choice=choice),text)
+            sent = h.server.engine.generate.call_args.args[0]
+            opening = '<function=' if text!=rest else '<function=respond_in_schema>\n'
+            self.assertTrue(self.tok.decode(sent['tokens'],skip_special_tokens=False).endswith(
+                '<|im_start|>assistant\n<think></think><tool_call>\n'+opening))
+            self.assertFalse(sent['thinking'])
+            self.assertTrue(sent['side'])
+            self.assertNotIn('opening',sent)
+            result = json.loads(h.wfile.getvalue())['choices'][0]
+            self.assertEqual(result['finish_reason'],'tool_calls')
+            call = result['message']['tool_calls'][0]['function']
+            self.assertEqual((call['name'],json.loads(call['arguments'])),('respond_in_schema',dict(shouldBlock=False)))
+
+    def test_required_tool_call_never_guesses(self):
+        # An incomplete or wrongly typed verdict is an error, so the client asks its user.
+        for text in ('</function>\n</tool_call>','<parameter=shouldBlock>\nmaybe\n</parameter>\n</function>\n</tool_call>'):
+            with patch('builtins.print'):
+                h = self.handler(dict(REQUEST,tools=[self.VERDICT],tool_choice='required'),text)
+            h.send_response.assert_called_once_with(503)
+
+    def test_unknown_named_tool(self):
+        with patch('builtins.print'):
+            h = self.handler(dict(REQUEST,tools=[self.OTHER],tool_choice=dict(type='function',function=dict(name='x'))),'')
+        h.send_response.assert_called_once_with(400)
+
+    def test_long_forced_calls_use_the_main_cache(self):
+        body = dict(REQUEST,tools=[self.VERDICT],tool_choice='required',messages=[dict(role='user',content=' a'*17000)])
+        with patch('builtins.print'):
+            h = self.handler(body,'')
+        self.assertNotIn('side',h.server.engine.generate.call_args.args[0])
+
+    def queue(self, waiting=0, gone=False):
+        h = Handler.__new__(Handler)
+        h.path = '/v1/chat/completions'
+        h.server = Mock(waiting=waiting,waiting_lock=threading.Lock())
+        h.server.engine.lock = threading.Lock()
+        h.server.engine.lock.acquire()
+        h.client_gone = Mock(return_value=gone)
+        h.reply = Mock()
+        return h
+
+    def test_queue(self):
+        h = self.queue()
+        threading.Timer(0.2,h.server.engine.lock.release).start()
+        self.assertTrue(h.wait_turn())
+        self.assertTrue(h.server.engine.lock.locked())
+        self.assertEqual(h.server.waiting,0)
+        full = self.queue(waiting=8)
+        self.assertFalse(full.wait_turn())
+        full.reply.assert_called_once()
+        self.assertEqual((full.reply.call_args.args[0],full.server.waiting),(429,8))
+        gone = self.queue(gone=True)
+        self.assertFalse(gone.wait_turn())
+        gone.reply.assert_not_called()
+        with patch('server.QUEUE_SECONDS',-1):
+            late = self.queue()
+            self.assertFalse(late.wait_turn())
+        self.assertEqual(late.reply.call_args.args[0],429)
 
     def test_explicit_clear(self):
         clear = self.handler({},'',path='/cache/clear')
