@@ -61,6 +61,9 @@ private struct Request: Decodable {
     let thinking: Bool
     let cacheSession: String?
     let sharedTokens: Int?
+    // A saved checkpoint of this prompt's first loadTokens tokens. The server compared them.
+    let load: String?
+    let loadTokens: Int?
     let verify: Bool?
 }
 
@@ -80,6 +83,53 @@ private struct Prefix {
             && checkpoint.processedTokenCount == tokens.count
             && request.tokens.starts(with: tokens)
     }
+}
+
+private struct Command: Decodable {
+    let save: String?
+}
+
+private enum DiskError: Error {
+    case checkpoint, layers
+}
+
+// One file per layer, so saving copies a single layer at a time instead of the whole cache.
+private func savePrefix(_ prefix: Prefix, to path: String) throws {
+    guard prefix.storage.restore(prefix.checkpoint) else { throw DiskError.checkpoint }
+    let folder = URL(fileURLWithPath: path, isDirectory: true)
+    for (index, layer) in prefix.storage.cache.enumerated() {
+        try savePromptCache(url: folder.appendingPathComponent("layer-\(index).safetensors"), cache: [layer])
+        Memory.clearCache()
+    }
+    if !prefix.streams.isEmpty {
+        let rows = Dictionary(uniqueKeysWithValues: prefix.streams.enumerated().map { (String($0), $1) })
+        try save(arrays: rows, url: folder.appendingPathComponent("streams.safetensors"))
+    }
+}
+
+private func loadPrefix(_ request: Request, session: String, count: Int, path: String,
+                        layers: Int) throws -> Prefix {
+    let folder = URL(fileURLWithPath: path, isDirectory: true)
+    let cache = try (0 ..< layers).map { index -> KVCache in
+        let layer = try loadPromptCacheSnapshot(url: folder.appendingPathComponent("layer-\(index).safetensors")).cache
+        guard layer.count == 1 else { throw DiskError.layers }
+        return layer[0]
+    }
+    var streams = [MLXArray]()
+    let file = folder.appendingPathComponent("streams.safetensors")
+    if FileManager.default.fileExists(atPath: file.path) {
+        let rows = try loadArrays(url: file)
+        streams = try (0 ..< rows.count).map {
+            guard let row = rows[String($0)] else { throw DiskError.layers }
+            return row
+        }
+        eval(streams)
+    }
+    let storage = KVCacheStorage(cache, plan: .disabled, processedTokenCount: count)
+    guard let checkpoint = storage.checkpoint() else { throw DiskError.checkpoint }
+    eval(checkpoint)
+    return Prefix(session: session, tokens: Array(request.tokens[..<count]), storage: storage,
+                  checkpoint: checkpoint, streams: streams)
 }
 
 // A checkpoint alone would trim the live timeline. Freeze an independent
@@ -179,12 +229,26 @@ private func generate(_ request: Request, model: Qwen4ExpModel, drafter: Qwen4Ex
     let shareAt = min(boundary, 7 * Prefix.chunk, eligible / Prefix.chunk * Prefix.chunk)
     let storage: KVCacheStorage
     var outcome = request.cacheSession == nil ? "off" : (boundary == 0 ? "short" : "miss")
+    var restored = "hit"
+    if let path = request.load, let count = request.loadTokens, let session = request.cacheSession,
+        prefix?.matches(request) != true, count <= boundary {
+        // Free the other conversation before reading this one.
+        prefix = nil
+        Memory.clearCache()
+        if let saved = try? loadPrefix(request, session: session, count: count, path: path,
+                                       layers: try model.newCache(parameters: nil).count),
+            saved.matches(request)
+        {
+            prefix = saved
+            restored = "disk"
+        }
+    }
     if let previous = prefix, previous.matches(request),
         previous.storage.restore(previous.checkpoint)
     {
         storage = previous.storage
         if drafter != nil { streams = previous.streams }
-        outcome = "hit"
+        outcome = restored
     } else {
         prefix = nil
         if let snapshot = shared, shareAt >= snapshot.tokens.count,

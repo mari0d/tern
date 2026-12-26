@@ -148,7 +148,7 @@ class ServerTests(unittest.TestCase):
     def test_idle_unload(self):
         engine = Mock(lock=threading.Lock(),idle_since=time.monotonic())
         engine.crowded.return_value = False
-        server = Mock(engine=engine,idle=90)
+        server = Mock(engine=engine,idle=90,pruned=0)
         LocalServer.service_actions(server)
         engine.close.assert_not_called()
         engine.idle_since -= 91
@@ -162,7 +162,7 @@ class ServerTests(unittest.TestCase):
     def test_idle_worker_yields_to_memory_pressure(self):
         engine = Mock(lock=threading.Lock(),idle_since=time.monotonic())
         engine.crowded.return_value = True
-        LocalServer.service_actions(Mock(engine=engine,idle=3600))
+        LocalServer.service_actions(Mock(engine=engine,idle=3600,pruned=0))
         engine.close.assert_called_once()
         def crowded(levels, step=6):
             engine = Engine('view')
@@ -341,13 +341,31 @@ class ServerTests(unittest.TestCase):
             body = json.dumps(dict(REQUEST,stream=stream)).encode()
             h.headers['Content-Length'] = str(len(body))
             h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
-            with patch('builtins.print') as log:
+            with patch('builtins.print') as log, patch('server.pressure_level',return_value=2):
                 h.do_POST()
-            h.server.engine.close.assert_called_once()
+            # Lasting pressure keeps the conversation on disk. Critical pressure is tested below.
+            h.server.engine.stop_and_save.assert_called_once()
+            h.server.engine.close.assert_not_called()
             self.assertIn(b'Close some large apps',h.wfile.getvalue())
             self.assertIn('memory pressure',h.server.engine.error['message'])
             self.assertTrue(h.server.engine.error['time'])
             self.assertIn('MemoryPressure',log.call_args.args)
+
+    def test_critical_memory_pressure_unloads_at_once(self):
+        from server import MemoryPressure
+        def interrupted():
+            yield from list(self.events('partial'))[:-1]
+            raise MemoryPressure('Mac memory pressure is critical')
+        h = self.handler(REQUEST,'hello')
+        h.server.engine.reset_mock()
+        h.server.engine.generate.return_value = interrupted()
+        body = json.dumps(REQUEST).encode()
+        h.headers['Content-Length'] = str(len(body))
+        h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+        with patch('builtins.print'), patch('server.pressure_level',return_value=4):
+            h.do_POST()
+        h.server.engine.stop_and_save.assert_not_called()
+        h.server.engine.close.assert_called_once_with(keep=False)
 
     def test_ollama_check_failures_are_reported(self):
         from server import check_idle

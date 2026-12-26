@@ -352,17 +352,27 @@
              metrics["count"] = step
              metrics["decode_seconds"] = -decodeStart.timeIntervalSinceNow
              metrics["reasoning"] = hidden
-@@ -336,11 +380,12 @@
+@@ -336,11 +380,22 @@
  func serve(_ model: Qwen4ExpModel) throws {
      eval(model)
      Memory.clearCache()
 -    try event(["ready": true, "supports_speculative": true])
-+    try event(["ready": true, "supports_speculative": true, "supports_cancel": cancelFD != nil])
++    try event(["ready": true, "supports_speculative": true, "supports_disk": true, "supports_cancel": cancelFD != nil])
      var prefix: Prefix?
      var shared: SharedPrefix?
      var drafter: Qwen4ExpMTPDraftModel?
      while let line = readLine() {
 +        drainCancel()
++        if let path = (try? JSONDecoder().decode(Command.self, from: Data(line.utf8)))?.save {
++            var saved = false
++            if let prefix {
++                do { try savePrefix(prefix, to: path); saved = true } catch { log("save failed: \(error)") }
++            }
++            try event(["saved_to_disk": saved, "tokens": prefix?.tokens.count ?? 0,
++                       "drafting": !(prefix?.streams.isEmpty ?? true)])
++            Memory.clearCache()
++            continue
++        }
          let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
          if request.speculative == true && drafter == nil { drafter = try loadDrafter(model) }
          try generate(request, model: model, drafter: request.speculative == true ? drafter : nil,

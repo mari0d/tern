@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -19,8 +20,9 @@ from pathlib import Path
 from tokenizers.decoders import DecodeStream
 from chat import MODEL, WINDOW, Invalid, parse_calls, prepare, require
 
+from diskcache import MIN_TOKENS, DiskCache
 from memory import Watch
-from model import stage_drafter, stage_weights, tokenizer
+from model import MANIFEST, stage_drafter, stage_weights, tokenizer
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE/'.runtime'
@@ -87,6 +89,11 @@ class Engine:
         self.view = view
         self.worker = RUNTIME/('worker-release' if release else 'worker')
         self.speculative_supported = False
+        self.disk = None
+        self.disk_supported = False
+        self.held = None  # Session and tokens of the worker's private checkpoint.
+        self.active = None  # The same for a request in progress.
+        self.critical = False
         self.proc = None
         self.cancel_fd = None
         self.error = None
@@ -98,7 +105,42 @@ class Engine:
         self.last = None
         self.idle_since = time.monotonic()
 
-    def close(self):
+    def save(self):
+        """Keep the private checkpoint on disk before the worker loses it. Best effort."""
+        if not (self.disk and self.disk_supported and self.held and self.proc and self.proc.poll() is None):
+            return
+        session, tokens = self.held
+        if len(tokens)<MIN_TOKENS or self.disk.current(session,tokens):
+            return
+        proc, started = self.proc, time.monotonic()
+        timer = threading.Timer(90,proc.kill)
+        partial = None
+        try:
+            # Checkpoints take about 40 KB per token with drafting data. Allow twice that.
+            partial = self.disk.begin(session,80_000*len(tokens))
+            if partial is None:
+                print('conversation cache not saved: too little free disk space',flush=True)
+                return
+            self.status = dict(phase='saving')
+            timer.start()
+            proc.stdin.write(json.dumps(dict(save=str(partial))).encode()+b'\n')
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline())
+            if reply.get('saved_to_disk') and reply['tokens']==len(tokens):
+                self.disk.commit(session,partial,tokens,reply['drafting'])
+                print(f'conversation cache saved: {len(tokens)} tokens in {time.monotonic()-started:.1f} s',flush=True)
+        except (OSError,ValueError,KeyError) as exc:
+            print('conversation cache not saved:',type(exc).__name__,flush=True)
+        finally:
+            timer.cancel()
+            if partial is not None:
+                shutil.rmtree(partial,ignore_errors=True)
+
+    def close(self, keep=True):
+        """Unload the worker. With keep, first save its checkpoint. Only do that while it is idle."""
+        if keep:
+            self.save()
+        self.held = self.active = None
         if self.proc:
             self.proc.terminate()
             try:
@@ -125,8 +167,33 @@ class Engine:
             try:
                 self.idle_guard.elevated()
             except MemoryPressure:
+                self.critical = pressure_level()>=4
                 return True
         return False
+
+    def stop_and_save(self):
+        """After lasting memory pressure: end the active request, keep its checkpoint, unload."""
+        if self.active and self.proc and self.cancel_fd is not None:
+            timer = threading.Timer(60,self.proc.kill)
+            timer.start()
+            try:
+                os.write(self.cancel_fd,b'x')
+                for line in self.proc.stdout:
+                    event = json.loads(line)
+                    if 'finish' in event:
+                        self.keep(event)
+                        break
+            except (OSError,ValueError):
+                self.held = None
+            finally:
+                timer.cancel()
+        self.close()
+
+    def keep(self, event):
+        """Record which checkpoint the worker holds once a request has ended."""
+        session, tokens = self.active
+        self.held = (session,tokens[:event['saved']]) if session and event.get('saved') else None
+        self.active = None
 
     def cancel(self, events, timeout=120):
         """Stop the active generation and keep the worker and its caches.
@@ -143,7 +210,7 @@ class Engine:
         if proc is not None and self.status.get('phase')=='idle':
             return  # The worker already finished. Its next request drains nothing.
         if proc is None or self.cancel_fd is None:
-            return self.close()
+            return self.close(keep=False)
         timer = threading.Timer(timeout,proc.kill)
         try:
             os.write(self.cancel_fd,b'x')
@@ -155,7 +222,7 @@ class Engine:
             pass
         finally:
             timer.cancel()
-        self.close()
+        self.close(keep=False)
 
     def generate(self, request):
         started = time.monotonic()
@@ -169,7 +236,7 @@ class Engine:
         size = len(request['tokens'])
         self.memory.start(size,loaded=self.proc is not None and self.proc.poll() is None)
         if self.proc is None or self.proc.poll() is not None:
-            self.close()
+            self.close(keep=False)
             self.status = dict(phase='loading')
             read_end, self.cancel_fd = os.pipe()
             try:
@@ -181,6 +248,7 @@ class Engine:
             ready = json.loads(self.proc.stdout.readline())
             if not ready['ready']:
                 raise RuntimeError('Worker unavailable')
+            self.disk_supported = ready.get('supports_disk',False)
             if not ready.get('supports_cancel'):
                 # The debug worker cannot stop early. Cancelling it means a reload.
                 os.close(self.cancel_fd)
@@ -190,6 +258,15 @@ class Engine:
                                           and self.worker.name=='worker-release')
         if request.get('speculative') and not self.speculative_supported:
             raise RuntimeError('Speculative decoding needs the corrected release worker')
+        session, tokens = request.get('cacheSession'), request['tokens']
+        if self.disk and self.disk_supported:
+            held = self.held and self.held[0]==session and tokens[:len(self.held[1])]==self.held[1]
+            if not held:
+                self.save()  # Another conversation is about to replace this one.
+                found = session and self.disk.find(session,tokens,request.get('speculative',False))
+                if found:
+                    request = dict(request,load=str(found[0]),loadTokens=found[1])
+        self.held, self.active = None, (session,tokens)
         self.status = dict(phase='prefill',input=size,processed=0,cached=0)
         try:
             self.proc.stdin.write(json.dumps(request).encode()+b'\n')
@@ -213,6 +290,7 @@ class Engine:
                     raise RuntimeError('Rebuild the Tern release worker for corrected speculative decoding')
                 self.last = dict(event,input=size,seconds=round(now-started,3))
                 self.error = None
+                self.keep(event)
                 print(json.dumps(self.last),flush=True)
                 self.status = dict(phase='idle',saved=event['saved'])
                 self.idle_since = now
@@ -299,7 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,dict(model=MODEL,mode='opt-in',worker=engine.worker.name,
                                        shared_prefix=self.server.shared_prefix,speculative=self.server.speculative,
                                        status=engine.status,error=engine.error,
-                                       memory_warning=engine.memory.warning,last=engine.last))
+                                       memory_warning=engine.memory.warning,
+                                       disk_cache=engine.disk.summary() if engine.disk else None,last=engine.last))
         self.reply(404,{})
 
     def do_POST(self):
@@ -314,7 +393,9 @@ class Handler(BaseHTTPRequestHandler):
         self.events = None
         try:
             if self.path=='/cache/clear':
-                engine.close()
+                engine.close(keep=False)
+                if engine.disk:
+                    engine.disk.clear()
                 engine.last = engine.error = None
                 return self.reply(200,dict(cleared=True))
             try:
@@ -345,8 +426,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.events is not None:
                 engine.cancel(self.events)
         except Exception as exc:
-            if not isinstance(exc,ToolCallError):
-                engine.close()
+            if isinstance(exc,MemoryPressure) and self.events is not None and pressure_level()<4:
+                # Stop generating, then keep the checkpoint so the conversation resumes quickly.
+                engine.stop_and_save()
+            elif not isinstance(exc,ToolCallError):
+                engine.close(keep=False)
             message = (LOW_MEMORY if isinstance(exc,MemoryPressure) else
                        str(exc) if isinstance(exc,RuntimeError) else 'generation or tool parsing failed')
             # Kept until a request succeeds, so status can explain an unloaded worker.
@@ -413,12 +497,21 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class LocalServer(ThreadingHTTPServer):
+    pruned = float('-inf')  # When old conversation caches were last removed.
+
     def service_actions(self):
         e = self.engine
+        if e.disk and time.monotonic()-self.pruned>3600 and e.lock.acquire(False):
+            self.pruned = time.monotonic()
+            try:
+                e.disk.prune()
+            finally:
+                e.lock.release()
         if e.proc and e.lock.acquire(False):
             try:
+                e.critical = False
                 if time.monotonic()-e.idle_since>self.idle or e.crowded():
-                    e.close()
+                    e.close(keep=not e.critical)
             finally:
                 e.lock.release()
 
@@ -432,6 +525,8 @@ def parse_args(argv=None):
                         help='reuse matching system and tool prefixes across cached sessions (default: on)')
     parser.add_argument('--idle',type=int,default=3600,
                         help='seconds without a request before the model and its caches unload (default: 3600)')
+    parser.add_argument('--disk-cache',action=argparse.BooleanOptionalAction,default=False,
+                        help='keep conversation caches in ~/Library/Caches/tern across unloads (default: off)')
     parser.add_argument('--notify',action=argparse.BooleanOptionalAction,default=True,
                         help='show a macOS notification when memory runs low (default: on)')
     mode = parser.add_mutually_exclusive_group()
@@ -476,6 +571,10 @@ def main():
         s.tok = tokenizer()
         s.engine = Engine(view,release=args.release)
         s.engine.memory.notifications = args.notify
+        if args.disk_cache:
+            with s.engine.worker.open('rb') as f:
+                build = hashlib.file_digest(f,'sha256').hexdigest()
+            s.engine.disk = DiskCache(dict(version=1,worker=build,model=MANIFEST))
         s.idle = args.idle
         s.shared_prefix = args.shared_prefix
         s.speculative = args.speculative
@@ -488,7 +587,8 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            s.engine.close()
+            # A reply in progress still owns the worker, so only save when it is free.
+            s.engine.close(keep=s.engine.lock.acquire(False))
 
 
 if __name__=='__main__':

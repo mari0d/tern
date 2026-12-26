@@ -156,7 +156,7 @@ Requests from browsers (any `Origin` header) are rejected.
 | `POST /v1/chat/completions` | Chat completion, streaming or not, with function calling |
 | `GET /v1/models` | The single model, `qwen4-swift`, with its 262,144-token window |
 | `GET /health` | Phase (`unloaded`, `waiting` for memory pressure to clear, `loading`, `prefill`, `decode`, `idle`), progress and the last request's metrics |
-| `POST /cache/clear` | Unload the worker and drop both prompt caches |
+| `POST /cache/clear` | Unload the worker, drop both prompt caches and delete any saved on disk |
 
 Supported request fields: `messages` (system, developer, user, assistant, tool; text only), `tools`
 with `tool_choice` `auto` or `none`, `stream` and `stream_options.include_usage`, `max_tokens` or
@@ -186,11 +186,20 @@ whose prompt extends the checkpoint restores it, including recurrent state, and 
 the remainder. Prompts of 512 tokens or fewer always run fresh. A **shared
 snapshot** holds up to 3,584 tokens of leading system instructions and tool definitions. It stops
 before the first user, assistant or tool message, and a new session with the same prefix forks it.
-Generated tokens are never added to a checkpoint, and nothing is written to disk.
+Generated tokens are never added to a checkpoint.
+
+By default nothing is written to disk, so an unload or a second conversation discards the checkpoint.
+With `serve --disk-cache`, Tern saves it first, under `~/Library/Caches/tern`, and loads it when the
+conversation continues. A 131K-token checkpoint took 5.2 GB and 1.6 seconds to save. Resuming it after
+a full unload took 14 seconds including the model load, with the same scores and tokens as one kept in
+memory. **These files reveal the conversation's text.** They are not encrypted, only
+your account can read them, and `bin/tern clear` deletes them. Tern keeps the three most recent, for
+up to seven days, and skips saving when less than 20 GB of disk would stay free. A rebuilt worker or a
+different model ignores and removes older files.
 
 Sharing is on by default. Turn it off with `serve --no-shared-prefix` unless every local client is
 trusted with the others' system prompts and tool definitions. `bin/tern status` shows
-`last.cache_result` (`hit`, `shared`, `miss`, `short` or `off`) and the token counts behind it.
+`last.cache_result` (`hit`, `disk`, `shared`, `miss`, `short` or `off`) and the token counts behind it.
 
 ## Drafting
 
@@ -223,7 +232,8 @@ and how each build was checked.
   looks too large for the memory left or when memory runs low during a reply. The thresholds were
   measured on a 48 GiB Mac. Turn notifications off with `serve --no-notify`. `bin/tern status` shows the
   warning under `memory_warning`, and the last failure under `error` until a request succeeds.
-- **Logs** contain counts, timings and Tern's own error messages only. The server never stores prompts or responses.
+- **Logs** contain counts, timings and Tern's own error messages only. The server never stores prompts or responses, except for
+  prompt checkpoints with `--disk-cache`.
 - **Long prompts are slow to start.** A cold 131K-token prompt took about 4 minutes to prefill, and a
   full 256K window about 9 minutes. The prompt caches exist to avoid repeating that work.
 - No vision input, constrained JSON output, custom stop sequences or log probabilities.
@@ -244,6 +254,7 @@ idle and normal memory pressure, and they write to new output directories under 
 .runtime/venv/bin/python -B checks/release_check.py .runtime/checks/scores 2047 8k --trace   # compare every score vector
 .runtime/venv/bin/python -B checks/http_check.py      # end-to-end API on port 11542
 .runtime/venv/bin/python -B checks/cancel_check.py    # disconnects keep the worker loaded
+.runtime/venv/bin/python -B checks/disk_check.py .runtime/checks/disk                 # a conversation resumed from disk matches one kept in memory
 .runtime/venv/bin/python -B checks/decode_scaling.py .runtime/checks/speed            # drafting speed by prompt length
 .runtime/venv/bin/python -B checks/window_check.py .runtime/checks/window --speed     # drafting to the full 262K window (~1 hour)
 .runtime/venv/bin/python -B checks/pair_kernel_check.py .runtime/checks/pair-kernel   # two-row MXFP8 kernel, bit for bit
@@ -258,7 +269,7 @@ the GPU checks.
 
 | Path | Contents |
 |---|---|
-| `server.py`, `chat.py`, `api.py`, `model.py`, `memory.py` | HTTP server, Qwen4 chat template and tool-call parser, client helper, pinned model staging, low-memory warning |
+| `server.py`, `chat.py`, `api.py`, `model.py`, `memory.py`, `diskcache.py` | HTTP server, Qwen4 chat template and tool-call parser, client helper, pinned model staging, low-memory warning, saved conversation caches |
 | `Worker.swift` | Request loop, prompt caches, samplers and drafting in the worker |
 | `probe/` | Model loader entry point, n-gram table mapping, loader patch and build pins |
 | `patches/` | Release-only changes to MLX's verification kernels and the mlx-swift-lm draft iterator |
