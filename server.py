@@ -117,7 +117,7 @@ class Engine:
         partial = None
         try:
             # Checkpoints take about 40 KB per token with drafting data. Allow twice that.
-            partial = self.disk.begin(session,80_000*len(tokens))
+            partial = self.disk.begin(session,tokens,80_000*len(tokens))
             if partial is None:
                 print('conversation cache not saved: too little free disk space',flush=True)
                 return
@@ -262,8 +262,12 @@ class Engine:
         if self.disk and self.disk_supported:
             held = self.held and self.held[0]==session and tokens[:len(self.held[1])]==self.held[1]
             if not held:
+                drafting = request.get('speculative',False)
+                # Looking first marks the match as recently used, so saving does not evict it.
+                found = session and self.disk.find(session,tokens,drafting)
                 self.save()  # Another conversation is about to replace this one.
-                found = session and self.disk.find(session,tokens,request.get('speculative',False))
+                # Saving can replace that match with a longer one, so look again.
+                found = session and self.disk.find(session,tokens,drafting)
                 if found:
                     request = dict(request,load=str(found[0]),loadTokens=found[1])
         self.held, self.active = None, (session,tokens)

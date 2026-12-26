@@ -16,7 +16,7 @@ A = list(range(3000))
 
 
 def write(cache, session, tokens, drafting=True):
-    partial = cache.begin(session,0)
+    partial = cache.begin(session,tokens,0)
     (partial/'layer-0.safetensors').write_bytes(b'x'*100)
     cache.commit(session,partial,tokens,drafting)
 
@@ -39,9 +39,34 @@ class Store(unittest.TestCase):
         self.assertIsNone(self.cache.find('plain',[*A,1],True))
         self.assertIsNotNone(self.cache.find('plain',[*A,1],False))
 
+    def test_conversations_share_a_session(self):
+        b = [*A[:1000],*range(50000,53000)]  # The same system prompt, then different text.
+        write(self.cache,'s',A)
+        write(self.cache,'s',b)
+        self.assertEqual(self.cache.find('s',[*A,1],True)[1],3000)
+        self.assertEqual(self.cache.find('s',[*b,1],True)[1],4000)
+        # A later turn replaces only its own conversation.
+        write(self.cache,'s',[*A,1,2])
+        self.assertEqual(self.cache.summary()['conversations'],2)
+        self.assertEqual(self.cache.find('s',[*A,1,2,3],True)[1],3002)
+        self.assertEqual(self.cache.find('s',[*b,1],True)[1],4000)
+        # A checkpoint without drafting data does not replace one that has it.
+        write(self.cache,'s',[*A,1,2,3],drafting=False)
+        self.assertEqual(self.cache.find('s',[*A,1,2,3,4],True)[1],3002)
+        self.assertEqual(self.cache.find('s',[*A,1,2,3,4],False)[1],3003)
+
+    def test_first_version_folders_still_load(self):
+        write(self.cache,'s',A)
+        folder = self.cache.saved()[0][1]
+        meta = json.loads((folder/'meta.json').read_text())
+        old = self.root/meta.pop('session')
+        (folder/'meta.json').write_text(json.dumps(meta))
+        folder.rename(old)
+        self.assertEqual(DiskCache(ID,self.root).find('s',[*A,1],True),(old,3000))
+
     def test_other_builds_and_unfinished_saves_are_removed(self):
         write(self.cache,'a',A)
-        self.cache.begin('b',0)
+        self.cache.begin('b',A,0)
         self.assertIsNotNone(DiskCache(ID,self.root).find('a',[*A,1],True))
         self.assertEqual(len(list(self.root.iterdir())),1)
         self.assertIsNone(DiskCache(dict(ID,worker='new'),self.root).find('a',[*A,1],True))
@@ -51,22 +76,29 @@ class Store(unittest.TestCase):
         os.umask(0o022)
         write(self.cache,'secret-session',A)
         self.assertEqual(self.root.stat().st_mode & 0o77,0)
-        self.assertEqual(self.cache.folder('secret-session').stat().st_mode & 0o77,0)
+        self.assertEqual(self.cache.saved()[0][1].stat().st_mode & 0o77,0)
         self.assertNotIn('secret',str(list(self.root.rglob('*'))))
 
     def test_limits(self):
-        for i,name in enumerate('abcde'):
+        def age(name, seconds):
+            os.utime(self.cache.find(name,[*A,1],True)[0]/'meta.json',(time.time()-seconds,)*2)
+        for i,name in enumerate('abcdefghij'):
             write(self.cache,name,A)
-            os.utime(self.cache.folder(name)/'meta.json',(time.time()-100+i,)*2)
+            age(name,100-i)
+        self.assertEqual(self.cache.summary()['conversations'],8)
+        self.assertIsNone(self.cache.find('b',[*A,1],True))
+        self.assertIsNotNone(self.cache.find('j',[*A,1],True))
+        for i,name in enumerate('cdefghij'):
+            age(name,100-i)
+        self.cache.prune(room=3*13_000)  # Each takes a little over 12,000 bytes.
         self.assertEqual(self.cache.summary()['conversations'],3)
-        self.assertIsNone(self.cache.find('a',[*A,1],True))
-        self.assertIsNotNone(self.cache.find('e',[*A,1],True))
-        for name in 'cde':
-            os.utime(self.cache.folder(name)/'meta.json',(time.time()-8*86400,)*2)
+        self.assertIsNotNone(self.cache.find('j',[*A,1],True))
+        for name in 'hij':
+            age(name,8*86400)
         self.cache.prune()
         self.assertEqual(self.cache.summary()['conversations'],0)
         with patch('diskcache.shutil.disk_usage',return_value=Mock(free=21*2**30)):
-            self.assertIsNone(self.cache.begin('a',2*2**30))
+            self.assertIsNone(self.cache.begin('a',A,2*2**30))
 
 
 class Worker:
@@ -142,6 +174,32 @@ class Decisions(unittest.TestCase):
         self.ask(None,[1,2,3])  # A request without a session also replaces it.
         self.assertEqual(self.ask('b',[*b,1])['loadTokens'],3584)
 
+    def test_two_conversations_in_one_session(self):
+        b = [*A[:600],*range(9000,13000)]
+        self.ask('s',A)
+        self.assertNotIn('load',self.ask('s',b))
+        for turn in range(3):
+            self.assertEqual(self.ask('s',[*A,*range(turn)])['loadTokens'],2560)
+            self.assertEqual(self.ask('s',[*b,*range(turn)])['loadTokens'],4096)
+        self.assertEqual(self.engine.disk.summary()['conversations'],2)
+
+    def test_going_back_to_an_earlier_turn(self):
+        self.ask('s',A)
+        self.engine.close()
+        self.start()
+        self.ask('s',[*A,*range(70000,72000)])
+        # The saved earlier turn is replaced by the longer one, so it must not be offered.
+        r = self.ask('s',[*A,*range(80000,82000)])
+        self.assertTrue('load' not in r or Path(r['load']).exists())
+
+    def test_saving_does_not_evict_the_one_needed(self):
+        b = list(range(9000,13000))
+        self.ask('s',b)
+        with patch('diskcache.KEEP',2):
+            self.ask('s',A)
+            write(self.engine.disk,'other',A)
+            self.assertIn('load',self.ask('s',[*b,1]))
+
     def test_small_or_disabled(self):
         self.ask('a',A[:1500])
         self.engine.close()
@@ -175,7 +233,7 @@ class Decisions(unittest.TestCase):
 
     def test_old_caches_expire_while_running(self):
         write(self.engine.disk,'old',A)
-        os.utime(self.engine.disk.folder('old')/'meta.json',(time.time()-8*86400,)*2)
+        os.utime(self.engine.disk.saved()[0][1]/'meta.json',(time.time()-8*86400,)*2)
         self.engine.proc = None
         LocalServer.service_actions(Mock(engine=self.engine,idle=1e12,pruned=float('-inf')))
         self.assertEqual(self.engine.disk.summary()['conversations'],0)

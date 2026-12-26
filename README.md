@@ -189,11 +189,12 @@ before the first user, assistant or tool message, and a new session with the sam
 Generated tokens are never added to a checkpoint.
 
 By default nothing is written to disk, so an unload or a second conversation discards the checkpoint.
-With `serve --disk-cache`, Tern saves it first, under `~/Library/Caches/tern`, and loads it when the
-conversation continues. A 131K-token checkpoint took 5.2 GB and 1.6 seconds to save. Resuming it after
+Two conversations with the same session ID replace each other too. With `serve --disk-cache`, Tern saves
+the checkpoint first, under `~/Library/Caches/tern`, and loads it when the
+conversation continues. It tells conversations apart by their tokens, so they can share a session ID. A 131K-token checkpoint took 5.2 GB and 1.6 seconds to save. Resuming it after
 a full unload took 14 seconds including the model load, with the same scores and tokens as one kept in
 memory. **These files reveal the conversation's text.** They are not encrypted, only
-your account can read them, and `bin/tern clear` deletes them. Tern keeps the three most recent, for
+your account can read them, and `bin/tern clear` deletes them. Tern keeps up to eight, or 30 GB, for
 up to seven days, and skips saving when less than 20 GB of disk would stay free. A rebuilt worker or a
 different model ignores and removes older files.
 
