@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from tokenizers.decoders import DecodeStream
-from chat import MODEL, WINDOW, parse_calls, prepare, require
+from chat import MODEL, WINDOW, Invalid, parse_calls, prepare, require
 
 from memory import Watch
 from model import stage_drafter, stage_weights, tokenizer
@@ -216,6 +216,7 @@ class Engine:
                 print(json.dumps(self.last),flush=True)
                 self.status = dict(phase='idle',saved=event['saved'])
                 self.idle_since = now
+                self.memory.finished()
                 yield event
                 return
             if 'processed' in event:
@@ -334,8 +335,10 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(400,dict(error=dict(message=
                             'Use the native sampler for speculation or set tern_speculative to false')))
                     request['speculative'] = True
-            except (TypeError,ValueError,KeyError,AttributeError,RecursionError):
-                return self.reply(400,dict(error=dict(message='invalid or unsupported Qwen4 request')))
+            except (TypeError,ValueError,KeyError,AttributeError,RecursionError) as exc:
+                reason = str(exc) if isinstance(exc,Invalid) else type(exc).__name__
+                print(time.strftime('%Y-%m-%d %H:%M:%S'),'request rejected:',reason,flush=True)
+                return self.reply(400,dict(error=dict(message='invalid or unsupported Qwen4 request: '+reason)))
             self.respond(data,request,schemas)
         except (BrokenPipeError,ConnectionResetError,TimeoutError,ClientGone):
             # The client left or stopped reading. Keep the loaded worker.

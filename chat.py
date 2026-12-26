@@ -25,9 +25,13 @@ If you choose to call a function, use exactly this format:
 </tool_call>"""
 
 
+class Invalid(ValueError):
+    """A request Tern does not accept. Messages are fixed text, never request content."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise Invalid(message)
 
 
 def plain(value):

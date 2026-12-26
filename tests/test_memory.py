@@ -28,7 +28,19 @@ class MemoryTests(unittest.TestCase):
         self.notify.assert_called_once()
         # The same small prompt fits normally, but not beside other large apps.
         self.assertIsNone(self.forecast(8139,10).warning)
-        self.assertIsNotNone(self.forecast(8139,22).warning)
+        self.assertIsNotNone(self.forecast(8139,24).warning)
+
+    def test_no_repeat_warning_for_a_size_that_worked(self):
+        watch = self.forecast(166000,16)
+        self.assertIsNotNone(watch.warning)
+        watch.finished()
+        self.assertIsNone(self.forecast(168000,16,watch,loaded=True).warning)
+        self.assertIsNotNone(self.forecast(240000,16,watch,loaded=True).warning)
+        # A size that ran low is not proven.
+        watch = self.forecast(166000,16)
+        watch.levels = [20,20,20]
+        watch.finished()
+        self.assertIsNotNone(self.forecast(166000,16,watch).warning)
 
     def test_live_level(self):
         def feed(levels):

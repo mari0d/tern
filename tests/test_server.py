@@ -446,6 +446,15 @@ class ServerTests(unittest.TestCase):
         a.close()
         self.assertTrue(h.client_gone())
 
+    def test_rejection_names_the_reason_only(self):
+        for bad,reason in [(dict(tool_choice='required'),'unsupported tool_choice'),(dict(messages=[dict(role='user')]*1,stop='private words'),'unsupported generation option')]:
+            with patch('builtins.print') as log:
+                h = self.handler(dict(REQUEST,**bad),'hello')
+            h.send_response.assert_called_once_with(400)
+            self.assertIn(reason,json.loads(h.wfile.getvalue())['error']['message'])
+            self.assertIn(reason,log.call_args.args)
+            self.assertNotIn('private',str(log.call_args)+h.wfile.getvalue().decode())
+
     def test_explicit_clear(self):
         clear = self.handler({},'',path='/cache/clear')
         clear.server.engine.close.assert_called_once()
