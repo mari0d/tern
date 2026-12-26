@@ -36,8 +36,9 @@ does not use it: a 1% gain does not justify the extra complexity around cancella
 
 - About 5% of the MXFP8 cost of exactness remains. The two-row kernel keeps the single-row thread
   layout, which uses memory bandwidth less efficiently than MLX's `qmv_wide`.
-- Tern drafts one token per verification round. Acceptance is high, so proposing more per round
-  could pay, but wider rounds would need the exactness corrections extended to three- and four-row
-  products.
+- Tern drafts one token per verification round, and deeper drafts look unlikely to pay on this
+  hardware. Ollama 0.40.21 drafts with the same model and adjusts its depth as it runs. Across 3,218
+  of my replies (951,036 rounds) it averaged 1.05 drafted tokens per round. It tried two or more in
+  half of the replies and kept returning to one. I have not measured deeper drafts in Tern itself.
 - The n-gram embedding tables are memory-mapped from disk instead of resident, to fit long contexts
   in 48 GiB. Their lookup cost per step has not been measured.
