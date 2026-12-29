@@ -59,6 +59,9 @@ private struct Request: Decodable {
     let temperature: Float
     let topK: Int
     let thinking: Bool
+    // After this many thinking tokens, thinkingClose is fed in the model's place and the answer starts.
+    let thinkingBudget: Int?
+    let thinkingClose: [Int32]?
     let cacheSession: String?
     let sharedTokens: Int?
     // A saved checkpoint of this prompt's first loadTokens tokens. The server compared them.
@@ -279,11 +282,12 @@ private func generate(_ request: Request, model: Qwen4ExpModel, drafter: Qwen4Ex
     // A shared hit can land exactly at the final private checkpoint.
     if outcome == "shared" && reused == boundary { savePrivate() }
     try event(["processed": reused, "cached": reused, "cache_result": outcome])
+    var active = storage
     func forward(_ ids: [Int32]) -> MLXArray {
         let tokens = MLXArray(ids).reshaped(1, -1)
-        let result = model.nextTokenLogits(.init(tokens: tokens), cache: storage.cache, state: nil)
+        let result = model.nextTokenLogits(.init(tokens: tokens), cache: active.cache, state: nil)
             .logits[0, -1, 0...].asType(.float32)
-        storage.commitProcessedTokens(ids.count)
+        active.commitProcessedTokens(ids.count)
         return result
     }
     let sampler = request.sampler ?? .native
@@ -329,6 +333,7 @@ private func generate(_ request: Request, model: Qwen4ExpModel, drafter: Qwen4Ex
             mainModel: PreparedTarget(model: model, logits: logits, streams: streams),
             drafter: drafter, mainCacheStorage: timeline, parameters: parameters, blockSize: 2)
         guard timeline.processedTokenCount == ids.count else { throw DraftError.invalidPrefill }
+        active = timeline
         if let saved = prefix {
             prefix = Prefix(session: saved.session, tokens: saved.tokens, storage: timeline,
                             checkpoint: saved.checkpoint, streams: saved.streams)
@@ -348,6 +353,18 @@ private func generate(_ request: Request, model: Qwen4ExpModel, drafter: Qwen4Ex
     }
     var thinking = request.thinking
     var hidden = 0
+    var emitted = [Int32]()
+    var forced = 0
+    func settleDrafting() {
+        guard let drafted = iterator else { return }
+        metrics["draft_proposed"] = drafted.proposedCount
+        metrics["draft_accepted"] = drafted.acceptedCount
+        metrics["draft_fallback"] = drafted.passthroughReason
+        // No generated state is reused. The next private hit restores
+        // the prompt checkpoint, including all recurrent leaves.
+        discardSpeculativePromptCacheCheckpoints(active.cache)
+        iterator = nil
+    }
     let decodeStart = Date()
     for step in 1...request.limit {
         let id: Int32
@@ -377,24 +394,35 @@ private func generate(_ request: Request, model: Qwen4ExpModel, drafter: Qwen4Ex
                 try event(["token": id])
             }
         }
-        if end || step == request.limit {
-            if let iterator {
-                metrics["draft_proposed"] = iterator.proposedCount
-                metrics["draft_accepted"] = iterator.acceptedCount
-                metrics["draft_fallback"] = iterator.passthroughReason
-                // No generated state is reused. The next private hit restores
-                // the prompt checkpoint, including all recurrent leaves.
-                discardSpeculativePromptCacheCheckpoints(storage.cache)
-            }
+        if end || step + forced >= request.limit {
+            settleDrafting()
             metrics["finish"] = end ? "stop" : "length"
-            metrics["count"] = step
+            metrics["count"] = step + forced
+            metrics["thinking_capped"] = forced > 0
             metrics["decode_seconds"] = -decodeStart.timeIntervalSinceNow
             metrics["reasoning"] = hidden
             metrics["peak_bytes"] = Memory.peakMemory
             try event(metrics)
             return
         }
-        if iterator == nil { logits = forward([id]) }
+        emitted.append(id)
+        // The cache can hold a drafted token that is not emitted yet. Then wait for the next step.
+        if let budget = request.thinkingBudget, let close = request.thinkingClose,
+            thinking, forced == 0, hidden >= budget, step + close.count < request.limit,
+            active.processedTokenCount <= ids.count + step
+        {
+            let unread = emitted[(active.processedTokenCount - ids.count)...]
+            settleDrafting()
+            // Read generated tokens one at a time, as ordinary decoding does. Drafting may have read the
+            // last one already, and a different grouping rounds differently.
+            for token in unread { _ = forward([token]) }
+            logits = forward(close)
+            forced = close.count
+            hidden += forced
+            thinking = false
+        } else if iterator == nil {
+            logits = forward([id])
+        }
     }
 }
 

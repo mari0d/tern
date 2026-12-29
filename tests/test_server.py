@@ -99,6 +99,26 @@ class ServerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(dict(REQUEST,max_tokens=2),self.tok)
 
+    def test_thinking_budget(self):
+        data,_ = prepare(REQUEST,self.tok)
+        self.assertNotIn('thinkingBudget',data)
+        for name in ('thinking_budget','tern_thinking_budget'):
+            data,_ = prepare({**REQUEST,name:8192},self.tok)
+            self.assertEqual(data['thinkingBudget'],8192)
+            self.assertEqual(data['thinkingClose'].count(248069),1)
+        data,_ = prepare(dict(REQUEST,thinking_budget=9,tern_thinking_budget=8),self.tok)
+        self.assertEqual(data['thinkingBudget'],8)
+        # A budget above the output limit shrinks. A tiny output limit leaves no room for one.
+        data,_ = prepare(dict(REQUEST,thinking_budget=32768,max_tokens=4000),self.tok)
+        self.assertEqual(data['thinkingBudget'],2000)
+        self.assertNotIn('thinkingBudget',prepare(dict(REQUEST,thinking_budget=99,max_tokens=8),self.tok)[0])
+        self.assertNotIn('thinkingBudget',
+                         prepare(dict(REQUEST,thinking_budget=99,reasoning_effort='none'),self.tok)[0])
+        self.assertFalse(prepare(dict(REQUEST,thinking_budget=0),self.tok)[0]['thinking'])
+        for bad in (-1,True,'8192',1.5):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                prepare(dict(REQUEST,thinking_budget=bad),self.tok)
+
     def test_sampler_is_opt_in(self):
         req = dict(REQUEST,seed=4303,temperature=0.3)
         native,_ = prepare(req,self.tok)

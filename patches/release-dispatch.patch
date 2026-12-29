@@ -254,12 +254,10 @@
    }
 --- a/Worker.swift
 +++ b/Worker.swift
-@@ -160,6 +160,23 @@
-     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-         try model.newCache(parameters: parameters)
+@@ -216,6 +216,23 @@
      }
-+}
-+
+ }
+ 
 +// The server writes a byte to this inherited pipe to stop the active request.
 +// The worker drains it before each request, so a late byte never cancels the
 +// next one. Release only.
@@ -275,10 +273,12 @@
 +    guard let fd = cancelFD else { return }
 +    var buffer = [UInt8](repeating: 0, count: 64)
 +    while cancelRequested() && read(fd, &buffer, buffer.count) > 0 {}
- }
- 
++}
++
  private func event(_ values: [String: Any]) throws {
-@@ -226,6 +243,11 @@
+     var line = try JSONSerialization.data(withJSONObject: values)
+     line.append(10)
+@@ -295,6 +312,11 @@
      var logits = MLXArray(Float(0))
      let prefillStart = Date()
      for i in stride(from: reused, to: ids.count, by: Prefix.chunk) {
@@ -290,7 +290,7 @@
          let end = min(ids.count, i + Prefix.chunk)
          if drafter != nil {
              var state = LMOutput.State()
-@@ -250,6 +272,23 @@
+@@ -319,6 +341,23 @@
          if end == boundary { savePrivate() }
          try event(["processed": end])
      }
@@ -314,16 +314,16 @@
      var iterator: MTPSpeculativeTokenIterator?
      if let drafter {
          let greedy = request.temperature == 0 || request.topK == 1
-@@ -263,6 +302,8 @@
+@@ -332,6 +371,8 @@
          iterator = try MTPSpeculativeTokenIterator(input: LMInput(tokens: MLXArray(ids)),
              mainModel: PreparedTarget(model: model, logits: logits, streams: streams),
              drafter: drafter, mainCacheStorage: timeline, parameters: parameters, blockSize: 2)
 +        // Dense attention holds at most indexer_budget keys per forward pass.
 +        iterator?.ternAttentionBoundary = try read("config", Qwen4ExpConfiguration.self).text.indexerBudget
          guard timeline.processedTokenCount == ids.count else { throw DraftError.invalidPrefill }
+         active = timeline
          if let saved = prefix {
-             prefix = Prefix(session: saved.session, tokens: saved.tokens, storage: timeline,
-@@ -271,6 +312,7 @@
+@@ -341,6 +382,7 @@
          streams.removeAll()
      }
      var metrics: [String: Any] = [
@@ -331,28 +331,28 @@
          "speculative": iterator != nil,
          "sampler": sampler.rawValue, "cached": reused, "cache_result": outcome, "saved": prefix?.tokens.count ?? 0,
          "shared_saved": shareAt > 0 ? (shared?.tokens.count ?? 0) : 0,
-@@ -312,8 +354,10 @@
+@@ -357,6 +399,7 @@
+     var forced = 0
+     func settleDrafting() {
+         guard let drafted = iterator else { return }
++        metrics["verification_boundary_steps"] = drafted.ternBoundarySteps
+         metrics["draft_proposed"] = drafted.proposedCount
+         metrics["draft_accepted"] = drafted.acceptedCount
+         metrics["draft_fallback"] = drafted.passthroughReason
+@@ -394,9 +437,10 @@
                  try event(["token": id])
              }
          }
--        if end || step == request.limit {
+-        if end || step + forced >= request.limit {
 +        let stop = !end && cancelRequested()
-+        if end || stop || step == request.limit {
-             if let iterator {
-+                metrics["verification_boundary_steps"] = iterator.ternBoundarySteps
-                 metrics["draft_proposed"] = iterator.proposedCount
-                 metrics["draft_accepted"] = iterator.acceptedCount
-                 metrics["draft_fallback"] = iterator.passthroughReason
-@@ -321,7 +365,7 @@
-                 // the prompt checkpoint, including all recurrent leaves.
-                 discardSpeculativePromptCacheCheckpoints(storage.cache)
-             }
++        if end || stop || step + forced >= request.limit {
+             settleDrafting()
 -            metrics["finish"] = end ? "stop" : "length"
 +            metrics["finish"] = end ? "stop" : (stop ? "cancel" : "length")
-             metrics["count"] = step
+             metrics["count"] = step + forced
+             metrics["thinking_capped"] = forced > 0
              metrics["decode_seconds"] = -decodeStart.timeIntervalSinceNow
-             metrics["reasoning"] = hidden
-@@ -336,16 +380,27 @@
+@@ -426,7 +470,7 @@
  func serve(_ model: Qwen4ExpModel) throws {
      eval(model)
      Memory.clearCache()
@@ -361,7 +361,7 @@
      var prefix: Prefix?
      var shared: SharedPrefix?
      var drafter: Qwen4ExpMTPDraftModel?
-     // A second, small pair of caches. Forced tool calls use it, so they leave the main conversation alone.
+@@ -434,6 +478,17 @@
      var sidePrefix: Prefix?
      var sideShared: SharedPrefix?
      while let line = readLine() {
@@ -379,5 +379,3 @@
          let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
          if request.speculative == true && drafter == nil { drafter = try loadDrafter(model) }
          let side = request.side == true
-         if side { swap(&prefix, &sidePrefix); swap(&shared, &sideShared) }
-         try generate(request, model: model, drafter: request.speculative == true ? drafter : nil,

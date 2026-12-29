@@ -290,6 +290,11 @@ def forced_opening(choice, tools):
     return opening.add(names[0],True).add('>\n') if len(names)==1 else opening
 
 
+# Fed in the model's place when a reply reaches its thinking budget.
+CLOSE_THINKING = ('\n\nI have reached the thinking limit for this reply. I will use what I know now, say what is '
+                  'still uncertain, and take the next step.\n</think>\n\n')
+
+
 def prepare(data, tokenizer, *, shared_prefix=False):
     require(data.get('model')==MODEL, 'unknown model')
     require(type(data.get('stream',False)) is bool and data.get('n',1)==1, 'single completion only')
@@ -301,6 +306,11 @@ def prepare(data, tokenizer, *, shared_prefix=False):
     tools = data.get('tools') or [] if choice!='none' else []
     effort = data.get('reasoning_effort','high')
     effort = {'none':'off','medium':'high','max':'xhigh'}.get(effort,effort)
+    # Qwen Code drops thinking_budget from extra_body when the effort level changes, but not the tern_ name.
+    budget = data.get('tern_thinking_budget',data.get('thinking_budget'))
+    require(budget is None or (type(budget) is int and 0<=budget<=WINDOW),'invalid thinking budget')
+    if budget==0:
+        effort = 'off'
     opening = forced_opening(choice,tools)
     if opening:
         effort = 'off'
@@ -312,6 +322,13 @@ def prepare(data, tokenizer, *, shared_prefix=False):
     limit = data.get('max_completion_tokens',data.get('max_tokens',min(16384,WINDOW-len(ids))))
     require(type(limit) is int and 0<limit<=16384 and len(ids)+limit<=WINDOW,
             'prompt plus output exceeds context or output cap')
+    capped = {}
+    if budget and effort!='off':
+        # Leave at least half of the output for the answer. Shrink the budget instead of refusing it.
+        close = encode(Parts().add(CLOSE_THINKING),tokenizer)[0]
+        budget = min(budget,limit//2)
+        if budget+len(close)<limit:
+            capped = dict(thinkingBudget=budget,thinkingClose=close)
     sampler = data.get('tern_sampler','native')
     require(sampler in ('native','ollama'),'expected native or ollama sampler')
     k = data.get('top_k',20)
@@ -335,5 +352,5 @@ def prepare(data, tokenizer, *, shared_prefix=False):
     verify = data.get('tern_verify',False)
     require(type(verify) is bool, 'invalid verification flag')
     return dict(tokens=ids,limit=limit,sampler=sampler,topK=k,temperature=temp,seed=seed,thinking=effort!='off',
-                cacheSession=session,sharedTokens=shared_tokens,verify=verify,
+                cacheSession=session,sharedTokens=shared_tokens,verify=verify,**capped,
                 **(dict(opening=forced) if forced else {})), schemas

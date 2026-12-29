@@ -167,7 +167,10 @@ with `tool_choice` `auto`, `none`, `required` or one named function, `stream` an
 
 The effort level guides the model but does not guarantee thinking: even at `high` it can answer or call a
 tool with almost none. Thinking counts toward the output limit, so a long stretch of it can leave
-little room for the answer.
+little room for the answer. `thinking_budget` limits it: after that many thinking tokens Tern ends the
+thinking with a short fixed sentence and the model answers from what it has. The budget is at most half of the
+output limit, `0` turns thinking off, and there is no limit by default. The rest of that reply is generated
+without drafting. `thinking_capped` in the request metrics shows when this happened.
 
 Tern-specific fields:
 
@@ -177,6 +180,7 @@ Tern-specific fields:
 | `tern_shared_prefix` | `true`/`false` overrides the server default for sharing system instructions and tool definitions across sessions. |
 | `tern_speculative` | `true`/`false` overrides the listener default for drafting. `true` is rejected under `serve --no-speculative`. |
 | `tern_sampler` | `native` (default) or `ollama`, Ollama's seeded sampling algorithm. |
+| `tern_thinking_budget` | The same as `thinking_budget`, and used instead of it when both are present. |
 | `tern_verify` | Records a SHA-256 of the full first-token score vector in the request metrics. |
 
 Responses report reused tokens in `usage.prompt_tokens_details.cached_tokens` and reasoning tokens
