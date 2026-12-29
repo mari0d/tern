@@ -262,7 +262,8 @@ def parse_calls(text, schemas):
                 require(type(value) in types[kind], 'wrong parameter type')
             args[key] = value
             text = text[p.end():]
-        end = re.match(r'</function>\s*</tool_call>',text)
+        # The model sometimes ends its turn right after a complete function, without the last tag.
+        end = re.match(r'</function>\s*(?:</tool_call>|\Z)',text)
         require(end and set(spec.get('required',[]))<=args.keys(), 'incomplete tool call')
         text = text[end.end():]
         calls.append(dict(type='function',id='call_'+secrets.token_hex(10),

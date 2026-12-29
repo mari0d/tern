@@ -207,6 +207,18 @@ class ServerTests(unittest.TestCase):
             with self.subTest(bad=bad),self.assertRaises(ValueError):
                 parse_calls(bad,SCHEMAS)
 
+    def test_missing_last_tag(self):
+        bare = CALL.removesuffix('</tool_call>').rstrip()
+        for text,count in ((bare,1),(bare+'\n',1),(CALL+'\n'+bare,2)):
+            with self.subTest(text=text):
+                calls = parse_calls(text,SCHEMAS)
+                self.assertEqual([previous(c) for c in calls],[CALL]*count)
+        for bad in (bare+'\nDone.',bare+CALL,bare.removesuffix('</function>'),bare+'\n</tool'):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                parse_calls(bad,SCHEMAS)
+        msg,finish,_ = completion(self.events(bare,'length'),self.tok,SCHEMAS,lambda _: None)
+        self.assertEqual((msg.get('tool_calls'),finish),(None,'length'))
+
     def test_truncated_call_never_emitted(self):
         parts = []
         msg,finish,_ = completion(self.events(CALL,'length'),self.tok,SCHEMAS,parts.append)
