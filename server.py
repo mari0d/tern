@@ -33,6 +33,7 @@ CALL_END = 248059  # </tool_call>
 SIDE_TOKENS = 16384
 QUEUE = 8  # Requests that may wait for the active one.
 QUEUE_SECONDS = 900
+START_SECONDS = 300  # Loading the model normally takes seconds.
 
 
 class MemoryPressure(RuntimeError):
@@ -253,7 +254,16 @@ class Engine:
                                              env=dict(os.environ,TERN_CANCEL_FD=str(read_end)))
             finally:
                 os.close(read_end)
-            ready = json.loads(self.proc.stdout.readline())
+            # A worker that hangs here would hold the lock, and every later request, for good.
+            timer = threading.Timer(START_SECONDS,self.proc.kill)
+            timer.start()
+            try:
+                line = self.proc.stdout.readline()
+            finally:
+                timer.cancel()
+            if not line:
+                raise RuntimeError('The worker stopped or took too long while loading the model')
+            ready = json.loads(line)
             if not ready['ready']:
                 raise RuntimeError('Worker unavailable')
             self.disk_supported = ready.get('supports_disk',False)

@@ -341,6 +341,23 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(engine.status['phase'],'unloaded')
             spawn.assert_not_called()
 
+    def test_worker_that_never_starts(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp, patch('server.check_ollama'), \
+                patch('server.pressure_level',return_value=1), patch('server.START_SECONDS',0.3):
+            for script in ('exec sleep 60','exit 1'):
+                with self.subTest(script=script):
+                    engine = Engine('view')
+                    engine.worker = Path(tmp)/'worker'
+                    engine.worker.write_text('#!/bin/sh\n'+script+'\n')
+                    engine.worker.chmod(0o700)
+                    started = time.monotonic()
+                    with patch.object(engine.memory,'start'), self.assertRaisesRegex(RuntimeError,'loading the model'):
+                        list(engine.generate(dict(tokens=[1])))
+                    self.assertLess(time.monotonic()-started,10)
+                    engine.close(keep=False)
+                    self.assertEqual(engine.status['phase'],'unloaded')
+
     def test_memory_pressure_is_explained(self):
         from server import MemoryPressure
         def interrupted():
