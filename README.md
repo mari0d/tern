@@ -165,6 +165,10 @@ with `tool_choice` `auto`, `none`, `required` or one named function, `stream` an
 `reasoning_effort` (`none`/`off`, `low`, `medium`/`high`, `max`/`xhigh`; default `high`).
 `stop`, `logprobs`, `response_format`, penalties, `logit_bias` and `n > 1` are rejected.
 
+The effort level guides the model but does not guarantee thinking: even at `high` it can answer or call a
+tool with almost none. Thinking counts toward the output limit, so a long stretch of it can leave
+little room for the answer.
+
 Tern-specific fields:
 
 | Field | Effect |
